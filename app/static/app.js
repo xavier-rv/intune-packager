@@ -1,0 +1,528 @@
+/* Intune Packager – interfaz */
+(() => {
+  "use strict";
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const state = { job: null, analysis: null, config: null, files: [], checks: null, summary: null,
+                  build: null, step: 1, maxStep: 1, preview: {}, previewTab: null, filter: null, system: {} };
+
+  /* ------------------------------------------------------------ utilidades */
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const human = (n) => { if (n == null) return "—"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; };
+  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+  function toast(msg, kind = "") {
+    const el = document.createElement("div");
+    el.className = "toast " + kind;
+    el.textContent = msg;
+    $("#toasts").appendChild(el);
+    setTimeout(() => { el.style.transition = "opacity .3s"; el.style.opacity = 0; setTimeout(() => el.remove(), 300); }, 4200);
+  }
+
+  async function api(path, opts = {}) {
+    const init = { method: opts.method || (opts.body ? "POST" : "GET"), headers: {} };
+    if (opts.body instanceof FormData) init.body = opts.body;
+    else if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers["Content-Type"] = "application/json"; }
+    const r = await fetch(path, init);
+    let data = null;
+    try { data = await r.json(); } catch { /* sin cuerpo */ }
+    if (!r.ok) {
+      const err = new Error(formatDetail(data?.detail) || `Error ${r.status}`);
+      err.status = r.status; err.data = data;
+      throw err;
+    }
+    return data;
+  }
+  function formatDetail(d) {
+    if (!d) return "";
+    if (typeof d === "string") return d;
+    if (Array.isArray(d)) return d.map((e) => `${(e.loc || []).slice(1).join(".")}: ${e.msg}`).join(" · ");
+    return JSON.stringify(d);
+  }
+
+  /* ------------------------------------------------------------ tema */
+  const savedTheme = (() => { try { return localStorage.getItem("ip-theme"); } catch { return null; } })();
+  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+  $("#btnTheme").onclick = () => {
+    const t = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem("ip-theme", t); } catch { /* ignore */ }
+  };
+
+  /* ------------------------------------------------------------ sistema */
+  api("/api/system").then((s) => {
+    state.system = s;
+    $("#sysBadges").innerHTML =
+      `<span class="sys-badge ${s.powershell ? "on" : ""}" title="Necesario para validar la sintaxis de los scripts">PowerShell</span>` +
+      `<span class="sys-badge ${s.sandbox ? "on" : ""}" title="Prueba real de instalación">Windows Sandbox</span>` +
+      `<span class="sys-badge on" title="Espacio libre">${human(s.free_disk)} libres</span>`;
+  }).catch(() => {});
+
+  /* ------------------------------------------------------------ pasos */
+  function goto(n, { force = false } = {}) {
+    if (!force && n > state.maxStep + 1) return;
+    state.step = n;
+    state.maxStep = Math.max(state.maxStep, n);
+    $$(".panel").forEach((p) => p.classList.toggle("hidden", +p.dataset.panel !== n));
+    $$("#stepper .step").forEach((b) => {
+      const s = +b.dataset.step;
+      b.classList.toggle("active", s === n);
+      b.classList.toggle("done", s < n && s <= state.maxStep);
+      b.disabled = s > state.maxStep || (!state.job && s > 1);
+    });
+    $$("#stepper .bar").forEach((bar, i) => bar.classList.toggle("done", i + 1 < n));
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+  async function navigate(n) {
+    if (n === 1) { if (state.job && !confirm("¿Empezar un paquete nuevo? El actual seguirá en el historial.")) return; reset(); return; }
+    if (n >= 3 && state.step === 3 && !validateForm()) return;
+    if (n === 4) { goto(4, { force: true }); await runChecks(); return; }
+    if (n === 5) { await runBuild(); return; }
+    goto(n, { force: true });
+    if (n === 3) refreshPreview();
+  }
+  $$("[data-goto]").forEach((b) => (b.onclick = () => navigate(+b.dataset.goto)));
+  $$("#stepper .step").forEach((b) => (b.onclick = () => navigate(+b.dataset.step)));
+
+  function reset() {
+    Object.assign(state, { job: null, analysis: null, config: null, files: [], checks: null, summary: null, build: null, maxStep: 1, preview: {} });
+    $("#uploadProgress").classList.add("hidden");
+    goto(1, { force: true });
+  }
+  $("#btnNew").onclick = reset;
+
+  /* ------------------------------------------------------------ 1. subida */
+  const dz = $("#dropzone");
+  ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
+  ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("drag"); }));
+  dz.addEventListener("drop", async (e) => {
+    const items = [...(e.dataTransfer.items || [])];
+    const entries = items.map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+    if (entries.length && entries.some((en) => en.isDirectory)) {
+      const out = [];
+      for (const en of entries) await walkEntry(en, "", out);
+      // Si se suelta una única carpeta, su nombre no forma parte de la ruta
+      const strip = entries.length === 1 && entries[0].isDirectory;
+      upload(out.map((o) => o.file), out.map((o) => (strip ? o.path.split("/").slice(1).join("/") : o.path)));
+    } else {
+      upload([...e.dataTransfer.files]);
+    }
+  });
+  dz.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") $("#fileInput").click(); });
+  function walkEntry(entry, prefix, out) {
+    return new Promise((resolve) => {
+      if (entry.isFile) entry.file((f) => { out.push({ file: f, path: prefix + f.name }); resolve(); }, resolve);
+      else if (entry.isDirectory) {
+        const reader = entry.createReader(); const all = [];
+        const read = () => reader.readEntries(async (batch) => {
+          if (!batch.length) { for (const en of all) await walkEntry(en, prefix + entry.name + "/", out); resolve(); }
+          else { all.push(...batch); read(); }
+        }, resolve);
+        read();
+      } else resolve();
+    });
+  }
+  $("#fileInput").onchange = (e) => { upload([...e.target.files]); e.target.value = ""; };
+  $("#folderInput").onchange = (e) => {
+    const files = [...e.target.files];
+    upload(files, files.map((f) => (f.webkitRelativePath || f.name).split("/").slice(1).join("/") || f.name));
+    e.target.value = "";
+  };
+
+  function xhrUpload(url, form, onProgress) {
+    return new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      x.open("POST", url);
+      x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+      x.upload.onload = () => onProgress(1);
+      x.onload = () => {
+        let d = null; try { d = JSON.parse(x.responseText); } catch { /* */ }
+        if (x.status >= 200 && x.status < 300) resolve(d); else reject(new Error(formatDetail(d?.detail) || `Error ${x.status}`));
+      };
+      x.onerror = () => reject(new Error("Error de red durante la subida"));
+      x.send(form);
+    });
+  }
+
+  async function upload(files, paths) {
+    if (!files.length) return;
+    const fd = new FormData();
+    files.forEach((f, i) => { fd.append("files", f, f.name); fd.append("paths", paths ? paths[i] : f.name); });
+    const total = files.reduce((a, f) => a + f.size, 0);
+    $("#uploadProgress").classList.remove("hidden");
+    const fill = $("#uploadFill");
+    fill.classList.remove("indeterminate");
+    $("#uploadLabel").textContent = `Subiendo ${files.length} fichero(s) · ${human(total)}`;
+    try {
+      const data = await xhrUpload("/api/jobs", fd, (p) => {
+        fill.style.width = Math.round(p * 100) + "%";
+        $("#uploadPct").textContent = Math.round(p * 100) + "%";
+        if (p >= 1) { $("#uploadLabel").textContent = "Analizando instalador…"; fill.classList.add("indeterminate"); $("#uploadPct").textContent = ""; }
+      });
+      state.job = data.id;
+      applyAnalysis(data);
+      if (data.expanded_zip) toast("ZIP descomprimido: su contenido es la carpeta del paquete", "ok");
+      state.maxStep = 2;
+      goto(2, { force: true });
+    } catch (err) {
+      toast(err.message, "error");
+      $("#uploadProgress").classList.add("hidden");
+    }
+  }
+
+  /* ------------------------------------------------------------ 2. análisis */
+  const TYPE_SHORT = { exe: "EXE", msi: "MSI", msp: "MSP", msix: "MSIX", ps1: "PS1", cmd: "CMD", vbs: "VBS", reg: "REG", zip: "ZIP", unknown: "?" };
+
+  function applyAnalysis(data) {
+    state.analysis = data.analysis;
+    state.config = data.config;
+    state.files = data.files || state.files;
+    state.checks = null; state.build = null;
+    renderAnalysis();
+    fillForm(state.config);
+  }
+
+  function renderAnalysis() {
+    const a = state.analysis;
+    $("#aType").textContent = a.type_label;
+    $("#aName").textContent = a.product_name || a.file_name;
+    $("#aPublisher").textContent = a.manufacturer || "Editor desconocido";
+    $("#aVersion").textContent = a.product_version ? "v" + a.product_version : "sin versión";
+    $("#aVersion").classList.toggle("hidden", false);
+    renderIcon();
+
+    const pills = [];
+    pills.push(`<span class="pill neutral">${esc(a.architecture || "neutral")}</span>`);
+    if (a.type === "exe") {
+      const sig = a.signature || {};
+      pills.push(sig.signed ? `<span class="pill ok">✓ Firmado · ${esc(sig.signer || "")}</span>` : `<span class="pill warn">⚠ Sin firma digital</span>`);
+      pills.push(a.framework ? `<span class="pill ok">${esc(a.framework.name)}</span>` : `<span class="pill warn">Framework no identificado</span>`);
+      if (a.execution_level) pills.push(`<span class="pill neutral">${esc(a.execution_level)}</span>`);
+    }
+    if (a.type === "msi") {
+      pills.push(`<span class="pill ok">Contexto ${esc(a.execution_context)}</span>`);
+      if (a.includes_services) pills.push(`<span class="pill neutral">Instala servicios</span>`);
+      if (a.requires_reboot) pills.push(`<span class="pill warn">Requiere reinicio</span>`);
+      if (a.has_custom_actions) pills.push(`<span class="pill neutral">Custom actions</span>`);
+    }
+    if (!a.parse_ok) pills.push(`<span class="pill bad">No se pudo analizar</span>`);
+    $("#aPills").innerHTML = pills.join("");
+
+    const rows = [["Fichero", a.file_name], ["Tamaño", human(a.size)], ["SHA-256", a.sha256]];
+    if (a.type === "msi") rows.push(["ProductCode", a.product_code], ["UpgradeCode", a.upgrade_code], ["PackageCode", a.package_code], ["ALLUSERS", a.allusers || "(vacío)"]);
+    if (a.type === "exe") {
+      rows.push(["Descripción", a.description], ["Nombre original", a.original_filename], ["Versión de fichero", a.file_version]);
+      if (a.framework) rows.push(["Silencioso", a.framework.silent_install]);
+      if (a.signature?.signed) rows.push(["Emisor", a.signature.issuer], ["Caduca", (a.signature.valid_to || "").slice(0, 10)]);
+    }
+    if (a.type === "msix") rows.push(["Identidad", a.identity_name], ["Publisher", a.publisher_dn]);
+    if (a.parse_error) rows.push(["Error", a.parse_error]);
+    $("#aDetails").innerHTML = rows.filter((r) => r[1]).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    renderFiles();
+  }
+
+  function renderIcon() {
+    const el = $("#appIcon");
+    if (state.hasIcon) el.innerHTML = `<img alt="" src="/api/jobs/${state.job}/icon?t=${Date.now()}">`;
+    else el.textContent = TYPE_SHORT[state.analysis?.type] || "APP";
+  }
+
+  function renderFiles() {
+    const setup = state.config?.setup_file;
+    $("#fileList").innerHTML = state.files.map((f) => `
+      <div class="file-row ${f.path === setup ? "selected" : ""}" data-path="${esc(f.path)}">
+        <input type="radio" name="setupPick" ${f.path === setup ? "checked" : ""} aria-label="Usar como instalador">
+        <span class="ftype">${esc(TYPE_SHORT[f.type] || f.type)}</span>
+        <span class="fname" title="${esc(f.path)}">${esc(f.path)}</span>
+        <span class="fsize">${human(f.size)}</span>
+        ${f.path === setup ? "" : `<button class="btn ghost icon-only small rm" title="Quitar"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`}
+      </div>`).join("");
+    $$("#fileList .file-row").forEach((row) => {
+      row.onclick = async (e) => {
+        const path = row.dataset.path;
+        if (e.target.closest(".rm")) {
+          const d = await api(`/api/jobs/${state.job}/files?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+          state.files = d.files; renderFiles(); refreshPreview(); return;
+        }
+        if (path === state.config.setup_file) return;
+        try {
+          applyAnalysis(await api(`/api/jobs/${state.job}/analyze`, { body: { setup_file: path } }));
+          toast(`Instalador cambiado a ${path}`, "ok");
+        } catch (err) { toast(err.message, "error"); }
+      };
+    });
+  }
+
+  $("#addFilesInput").onchange = async (e) => {
+    const files = [...e.target.files]; e.target.value = "";
+    if (!files.length) return;
+    const fd = new FormData();
+    files.forEach((f) => { fd.append("files", f, f.name); fd.append("paths", f.name); });
+    try {
+      const d = await api(`/api/jobs/${state.job}/files`, { body: fd });
+      state.files = d.files; renderFiles(); toast(`${files.length} fichero(s) añadidos`, "ok");
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  /* ------------------------------------------------------------ 3. configuración */
+  const form = $("#cfgForm");
+  const NUMERIC = new Set(["max_runtime", "min_disk_mb", "min_memory_mb"]);
+
+  function fillForm(cfg) {
+    for (const el of form.elements) {
+      if (!el.name) continue;
+      const [obj, key] = el.name.startsWith("det.") ? [cfg.detection, el.name.slice(4)] : [cfg, el.name];
+      const v = obj[key];
+      if (el.type === "checkbox") el.checked = !!v;
+      else el.value = v ?? "";
+    }
+    setDetType(cfg.detection.type);
+    renderCodes();
+    renderFwHint();
+  }
+
+  function readForm() {
+    const cfg = structuredClone(state.config);
+    for (const el of form.elements) {
+      if (!el.name) continue;
+      const body = el.closest("[data-det-body]");
+      if (body && body.classList.contains("hidden")) continue;
+      const [obj, key] = el.name.startsWith("det.") ? [cfg.detection, el.name.slice(4)] : [cfg, el.name];
+      if (el.type === "checkbox") obj[key] = el.checked;
+      else if (NUMERIC.has(key)) obj[key] = el.value === "" ? null : Number(el.value);
+      else obj[key] = el.value;
+    }
+    cfg.return_codes = $$("#codesBody tr").map((tr) => ({ code: Number($("input", tr).value), type: $("select", tr).value }))
+      .filter((r) => Number.isFinite(r.code));
+    state.config = cfg;
+    return cfg;
+  }
+
+  function validateForm() {
+    let ok = true;
+    for (const name of ["display_name", "publisher", "install_command", "uninstall_command"]) {
+      const el = form.elements[name];
+      const bad = !el.value.trim();
+      el.classList.toggle("invalid", bad);
+      if (bad) ok = false;
+    }
+    if (!ok) toast("Completa los campos obligatorios (*)", "error");
+    return ok;
+  }
+
+  $$("#cfgTabs .tab").forEach((t) => (t.onclick = () => {
+    $$("#cfgTabs .tab").forEach((x) => x.classList.toggle("active", x === t));
+    $$("#cfgForm .tab-body").forEach((b) => b.classList.toggle("hidden", b.dataset.body !== t.dataset.tab));
+  }));
+
+  function setDetType(type) {
+    state.config.detection.type = type;
+    $$("#detSeg button").forEach((b) => b.classList.toggle("active", b.dataset.det === type));
+    $$("[data-det-body]").forEach((b) => b.classList.toggle("hidden", b.dataset.detBody !== type));
+  }
+  $$("#detSeg button").forEach((b) => (b.onclick = () => { readForm(); setDetType(b.dataset.det); onFormChange(); }));
+
+  const CODE_TYPES = { success: "Correcto", softReboot: "Reinicio suave", hardReboot: "Reinicio forzado", retry: "Reintentar", failed: "Error" };
+  function renderCodes() {
+    $("#codesBody").innerHTML = state.config.return_codes.map((r) => `
+      <tr><td><input type="number" value="${r.code}" class="mono"></td>
+      <td><select>${Object.entries(CODE_TYPES).map(([k, v]) => `<option value="${k}" ${k === r.type ? "selected" : ""}>${v}</option>`).join("")}</select></td>
+      <td><button type="button" class="btn ghost icon-only small" title="Quitar"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></td></tr>`).join("");
+    $$("#codesBody button").forEach((b, i) => (b.onclick = () => { readForm(); state.config.return_codes.splice(i, 1); renderCodes(); onFormChange(); }));
+  }
+  $("#btnAddCode").onclick = () => { readForm(); state.config.return_codes.push({ code: 0, type: "failed" }); renderCodes(); };
+
+  function renderFwHint() {
+    const a = state.analysis; const el = $("#fwHint");
+    if (!a) return;
+    if (a.type === "exe" && a.framework) el.innerHTML = `<div class="hint">Detectado <b>${esc(a.framework.name)}</b>: instalación <code>${esc(a.framework.silent_install)}</code> · desinstalación <code>${esc(a.framework.silent_uninstall || "—")}</code></div>`;
+    else if (a.type === "exe") el.innerHTML = `<div class="hint warn">No se ha identificado el framework del instalador. Prueba <code>/S</code>, <code>/silent</code>, <code>/quiet</code> o <code>/?</code> y verifícalo con la prueba en Sandbox.</div>`;
+    else if (a.type === "msix") el.innerHTML = `<div class="hint">El MSIX se aprovisiona para todos los usuarios con <code>Add-AppxProvisionedPackage</code>.</div>`;
+    else el.innerHTML = "";
+  }
+
+  async function regenCommands() {
+    const cfg = readForm();
+    try {
+      const d = await api(`/api/jobs/${state.job}/commands`, { body: cfg });
+      form.elements.install_command.value = d.install_command;
+      form.elements.uninstall_command.value = d.uninstall_command;
+      readForm(); refreshPreview();
+    } catch (err) { toast(err.message, "error"); }
+  }
+  $("#btnRegen").onclick = regenCommands;
+  form.elements.use_wrapper.addEventListener("change", regenCommands);
+  form.elements.install_args.addEventListener("change", () => { if (!form.elements.use_wrapper.checked) regenCommands(); });
+
+  const onFormChange = debounce(() => { readForm(); refreshPreview(); }, 450);
+  form.addEventListener("input", (e) => { e.target.classList.remove("invalid"); onFormChange(); });
+  form.addEventListener("change", onFormChange);
+
+  $("#iconInput").onchange = async (e) => {
+    const f = e.target.files[0]; e.target.value = "";
+    if (!f) return;
+    const fd = new FormData(); fd.append("file", f);
+    try { await api(`/api/jobs/${state.job}/icon`, { body: fd }); state.hasIcon = true; renderIcon(); toast("Logotipo guardado", "ok"); refreshPreview(); }
+    catch (err) { toast(err.message, "error"); }
+  };
+
+  /* ------------------------------------------------------------ vista previa */
+  const escHtml = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  function highlight(code, name) {
+    const s = escHtml(code);
+    if (name.endsWith(".json")) {
+      return s.replace(/("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?\b)/g,
+        (m, str, colon, kw, num) => str ? (colon ? `<span class="v">${str}</span>${colon}` : `<span class="s">${str}</span>`)
+          : kw ? `<span class="k">${kw}</span>` : `<span class="n">${num}</span>`);
+    }
+    return s.replace(/(&lt;#[\s\S]*?#&gt;)|(#.*$)|('(?:[^']|'')*')|("(?:[^"`]|`.)*")|(\$[\w:]+)|\b(if|else|elseif|foreach|function|param|try|catch|finally|return|exit|switch|default|throw|continue)\b/gim,
+      (m, bc, c, sq, dq, v) => bc || c ? `<span class="c">${m}</span>` : sq || dq ? `<span class="s">${m}</span>` : v ? `<span class="v">${m}</span>` : `<span class="k">${m}</span>`);
+  }
+  function renderPreview() {
+    const names = Object.keys(state.preview);
+    if (!names.includes(state.previewTab)) state.previewTab = names[0];
+    $("#previewTabs").innerHTML = names.map((n) => `<button class="tab ${n === state.previewTab ? "active" : ""}" data-n="${esc(n)}">${esc(n)}</button>`).join("");
+    $$("#previewTabs .tab").forEach((t) => (t.onclick = () => { state.previewTab = t.dataset.n; renderPreview(); }));
+    $("#previewCode").innerHTML = state.previewTab ? highlight(state.preview[state.previewTab], state.previewTab) : "";
+  }
+  async function refreshPreview() {
+    if (!state.job || !state.config) return;
+    try { state.preview = await api(`/api/jobs/${state.job}/preview`, { body: state.config }); renderPreview(); }
+    catch (err) { $("#previewCode").textContent = "// " + err.message; }
+  }
+  $("#btnCopyPreview").onclick = () => {
+    navigator.clipboard?.writeText(state.preview[state.previewTab] || "").then(() => toast("Copiado al portapapeles", "ok"));
+  };
+
+  /* ------------------------------------------------------------ 4. pruebas */
+  async function runChecks() {
+    readForm();
+    $("#checkList").innerHTML = `<div class="empty"><div class="spinner-cube"><div></div><div></div><div></div><div></div></div><p>Ejecutando pruebas…</p></div>`;
+    try {
+      const d = await api(`/api/jobs/${state.job}/checks`, { body: state.config });
+      state.checks = d.checks; state.summary = d.summary; state.filter = null;
+      renderChecks();
+    } catch (err) { toast(err.message, "error"); $("#checkList").innerHTML = `<div class="empty">${esc(err.message)}</div>`; }
+  }
+  function renderChecks() {
+    const s = state.summary;
+    $("#cPass").textContent = s.pass; $("#cWarn").textContent = s.warn; $("#cFail").textContent = s.fail; $("#cInfo").textContent = s.info;
+    const ring = $("#ringFg");
+    ring.style.stroke = s.fail ? "var(--fail)" : s.warn ? "var(--warn)" : "var(--pass)";
+    requestAnimationFrame(() => (ring.style.strokeDashoffset = 326.7 * (1 - s.score / 100)));
+    animateNumber($("#scoreVal"), s.score);
+    $("#scoreLabel").textContent = s.fail ? `${s.fail} error(es) bloquean el paquete` : s.warn ? "Listo, revisa los avisos" : "¡Todo perfecto!";
+    $("#scoreLabel").style.color = s.fail ? "var(--fail)" : s.warn ? "var(--warn)" : "var(--pass)";
+    $("#btnToBuild").disabled = s.blocking;
+    $$(".count").forEach((c) => c.classList.toggle("active", c.dataset.filter === state.filter));
+
+    const order = { fail: 0, warn: 1, pass: 2, info: 3 };
+    const items = state.checks.filter((c) => !state.filter || c.status === state.filter);
+    const groups = {};
+    items.forEach((c) => (groups[c.category] ||= []).push(c));
+    const sym = { pass: "✓", warn: "!", fail: "✕", info: "i" };
+    let delay = 0;
+    $("#checkList").innerHTML = Object.entries(groups)
+      .sort((a, b) => Math.min(...a[1].map((c) => order[c.status])) - Math.min(...b[1].map((c) => order[c.status])))
+      .map(([cat, list]) => `<div class="check-group"><div class="check-group-title">${esc(cat)}</div>${
+        list.sort((a, b) => order[a.status] - order[b.status]).map((c) => `
+          <div class="check-item ${c.status}" style="animation-delay:${(delay += 18)}ms">
+            <span class="st ${c.status}">${sym[c.status]}</span>
+            <div class="grow"><div class="cname">${esc(c.name)}</div>${c.detail ? `<div class="cdetail">${esc(c.detail)}</div>` : ""}</div>
+          </div>`).join("")}</div>`).join("") || `<div class="empty">Sin resultados con este filtro</div>`;
+  }
+  function animateNumber(el, to) {
+    const from = +el.textContent || 0; const t0 = performance.now();
+    const tick = (t) => { const p = Math.min(1, (t - t0) / 900); el.textContent = Math.round(from + (to - from) * (1 - Math.pow(1 - p, 3))); if (p < 1) requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  }
+  $$(".count").forEach((c) => (c.onclick = () => { state.filter = state.filter === c.dataset.filter ? null : c.dataset.filter; renderChecks(); }));
+  $("#btnShowAll").onclick = () => { state.filter = null; renderChecks(); };
+  $("#btnRecheck").onclick = runChecks;
+
+  /* ------------------------------------------------------------ 5. empaquetado */
+  async function runBuild() {
+    readForm();
+    goto(5, { force: true });
+    $("#buildRunning").classList.remove("hidden"); $("#buildDone").classList.add("hidden");
+    const phases = ["Copiando contenido", "Generando scripts", "Comprimiendo", "Cifrando con AES-256", "Verificando el paquete"];
+    let i = 0; $("#buildPhase").textContent = phases[0];
+    const timer = setInterval(() => { i = Math.min(i + 1, phases.length - 1); $("#buildPhase").textContent = phases[i]; }, 700);
+    try {
+      const d = await api(`/api/jobs/${state.job}/build`, { body: state.config });
+      state.build = d; state.checks = d.checks; state.summary = d.summary;
+      renderBuild();
+    } catch (err) {
+      if (err.status === 422 && err.data?.checks) {
+        state.checks = err.data.checks; state.summary = err.data.summary;
+        goto(4, { force: true }); renderChecks();
+      } else goto(4, { force: true });
+      toast(err.message, "error");
+    } finally { clearInterval(timer); }
+  }
+
+  function renderBuild() {
+    const b = state.build; const v = b.verification;
+    $("#buildRunning").classList.add("hidden"); $("#buildDone").classList.remove("hidden");
+    $(".success-card").classList.toggle("failed", !v.ok);
+    $("#doneTitle").textContent = v.ok ? `${state.config.display_name} está listo para Intune` : "El paquete no ha superado la verificación";
+    $("#doneSub").textContent = `${b.intunewin} · ${human(b.intunewin_size)} · generado en ${b.build_seconds}s · puntuación ${b.summary.score}/100`;
+    const base = `/api/jobs/${state.job}/download/`;
+    $("#dlBundle").href = base + "bundle";
+    $("#dlIntunewin").href = base + encodeURIComponent(b.intunewin);
+    $("#verifyList").innerHTML = v.steps.map((s) => `<li><span class="st ${s.ok ? "pass" : "fail"}">${s.ok ? "✓" : "✕"}</span>${esc(s.name)}<span class="vd" title="${esc(s.detail)}">${esc(s.detail)}</span></li>`).join("");
+    const ico = (n) => n.endsWith(".ps1") ? "⚡" : n.endsWith(".json") ? "{}" : n.endsWith(".md") ? "📄" : n.endsWith(".intunewin") ? "📦" : n.endsWith(".cmd") ? "▶" : n.endsWith(".wsb") ? "🧪" : "•";
+    $("#outFiles").innerHTML = b.outputs.map((n) => `<a class="out-file" href="${base}${encodeURIComponent(n)}" download>${ico(n)} <span>${esc(n)}</span></a>`).join("");
+    const tenant = state.config.tenant_id || "contoso.onmicrosoft.com";
+    $("#uploadCmd").textContent = `.\\Upload-ToIntune.ps1 -TenantId ${tenant}`;
+    $("#sandboxBox").innerHTML = state.system.sandbox
+      ? `<button class="btn" id="btnSandbox">🧪 Probar ahora en Windows Sandbox</button>`
+      : `<div class="hint">Para la prueba real de instalación, descarga el ZIP en un Windows 10/11 Pro o Enterprise y ejecuta <code>Start-SandboxTest.cmd</code>.</div>`;
+    const sb = $("#btnSandbox");
+    if (sb) sb.onclick = async () => { try { toast((await api(`/api/jobs/${state.job}/sandbox`, { body: {} })).message, "ok"); } catch (err) { toast(err.message, "error"); } };
+    toast(v.ok ? "Paquete generado y verificado" : "Verificación fallida", v.ok ? "ok" : "error");
+  }
+  $$("[data-copy]").forEach((b) => (b.onclick = () => navigator.clipboard?.writeText($("#" + b.dataset.copy).textContent).then(() => toast("Copiado", "ok"))));
+
+  /* ------------------------------------------------------------ historial */
+  const drawer = $("#drawer"), scrim = $("#scrim");
+  const closeDrawer = () => { drawer.classList.remove("open"); scrim.classList.remove("open"); };
+  $("#btnCloseDrawer").onclick = closeDrawer; scrim.onclick = closeDrawer;
+  $("#btnHistory").onclick = async () => {
+    drawer.classList.add("open"); scrim.classList.add("open");
+    const list = await api("/api/jobs").catch(() => []);
+    $("#historyList").innerHTML = list.length ? list.map((j) => `
+      <div class="h-item" data-id="${j.id}">
+        <div class="h-main"><div class="h-name">${esc(j.name || j.id)} ${j.version ? `<span class="muted">${esc(j.version)}</span>` : ""}</div>
+        <div class="h-meta">${esc(j.type || "")} · ${new Date((j.updated || j.created) * 1000).toLocaleString()}</div></div>
+        <span class="h-badge ${j.status === "built" ? "built" : "other"}">${j.status === "built" ? "Listo" : esc(j.status || "")}</span>
+        <button class="btn ghost icon-only small" data-del title="Eliminar"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>
+      </div>`).join("") : `<div class="empty">Todavía no hay paquetes</div>`;
+    $$("#historyList .h-item").forEach((el) => (el.onclick = async (e) => {
+      const id = el.dataset.id;
+      if (e.target.closest("[data-del]")) {
+        if (!confirm("¿Eliminar este paquete y sus ficheros?")) return;
+        await api(`/api/jobs/${id}`, { method: "DELETE" }); el.remove();
+        if (state.job === id) reset();
+        return;
+      }
+      await openJob(id); closeDrawer();
+    }));
+  };
+  async function openJob(id) {
+    try {
+      const j = await api(`/api/jobs/${id}`);
+      state.job = id; state.files = j.files;
+      state.hasIcon = false;
+      if (!j.analysis) { toast("Este trabajo no llegó a analizarse", "error"); return; }
+      applyAnalysis({ analysis: j.analysis, config: j.config, files: j.files });
+      fetch(`/api/jobs/${id}/icon`).then((r) => { state.hasIcon = r.ok; renderIcon(); }).catch(() => {});
+      if (j.checks) { state.checks = j.checks; state.summary = j.summary; }
+      state.maxStep = j.status === "built" ? 4 : j.checks ? 4 : 3;
+      goto(j.checks ? 4 : 2, { force: true });
+      if (j.checks) renderChecks();
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  goto(1, { force: true });
+})();

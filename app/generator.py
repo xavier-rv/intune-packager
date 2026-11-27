@@ -1,0 +1,717 @@
+"""Genera la configuración sugerida, los scripts (instalación, desinstalación,
+detección, prueba en Sandbox, subida a Intune) y el JSON de Graph."""
+from __future__ import annotations
+
+import base64
+import json
+import re
+from pathlib import Path, PureWindowsPath
+
+from .models import AppConfig, DetectionRule
+
+UNINSTALL_KEYS = [
+    r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+    r"HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+    r"HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+]
+MARKER_KEY = r"SOFTWARE\IntunePackager\Apps"
+SCRIPT_TYPES = ("ps1", "cmd", "vbs", "reg")
+
+OS_RELEASES = {
+    "W10_1809": "1809", "W10_1909": "1909", "W10_2004": "2004", "W10_20H2": "2H20",
+    "W10_21H1": "21H1", "W10_21H2": "21H2", "W10_22H2": "22H2",
+    "W11_21H2": "W11_21H2", "W11_22H2": "W11_22H2", "W11_23H2": "W11_23H2", "W11_24H2": "W11_24H2",
+}
+
+
+def safe_name(name: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return s[:60] or "App"
+
+
+def ps_quote(s: str) -> str:
+    """Cadena literal PowerShell entre comillas simples."""
+    return "'" + (s or "").replace("'", "''") + "'"
+
+
+def win_path(rel: str) -> str:
+    return str(PureWindowsPath(rel))
+
+
+def guess_display_match(name: str) -> str:
+    """Patrón -like a partir del nombre, sin números de versión ni arquitectura."""
+    base = re.sub(r"\b(v?\d+(\.\d+)+|x64|x86|amd64|arm64|64-bit|32-bit|setup|installer)\b", "",
+                  name, flags=re.I)
+    base = re.sub(r"\s{2,}", " ", base).strip(" -_.()")
+    return (base or name).strip() + "*"
+
+
+# --------------------------------------------------------------------------- sugerencia
+
+def suggest_config(analysis: dict, setup_rel: str) -> AppConfig:
+    kind = analysis.get("type")
+    name = (analysis.get("product_name") or Path(setup_rel).stem).strip()
+    version = (analysis.get("product_version") or "").strip()
+    publisher = (analysis.get("manufacturer") or "").strip()
+    arch = analysis.get("architecture", "neutral")
+    architecture = {"x64": "x64", "arm64": "arm64", "x86": "x64x86"}.get(arch, "x64x86")
+
+    cfg = AppConfig(setup_file=setup_rel, display_name=name, publisher=publisher, version=version,
+                    description=analysis.get("description") or f"{name} {version}".strip(),
+                    architecture=architecture)
+    fw = analysis.get("framework") or {}
+    match = guess_display_match(name)
+
+    if kind == "msi":
+        cfg.use_wrapper = False
+        cfg.install_args = "/qn /norestart"
+        cfg.detection = DetectionRule(type="msi", product_code=analysis.get("product_code", ""),
+                                      product_version=version,
+                                      version_operator="greaterThanOrEqual" if version else "notConfigured")
+        if analysis.get("execution_context") == "User":
+            cfg.install_context = "user"
+    elif kind == "exe":
+        cfg.use_wrapper = True
+        cfg.install_args = fw.get("silent_install", "/S")
+        cfg.uninstall_args = fw.get("silent_uninstall", "/S")
+        cfg.detection = DetectionRule(type="script", display_name_match=match, product_version=version,
+                                      version_operator="greaterThanOrEqual" if version else "notConfigured")
+    elif kind == "msix":
+        cfg.use_wrapper = True
+        cfg.detection = DetectionRule(type="script", display_name_match=analysis.get("identity_name", name),
+                                      product_version=version)
+    elif kind == "msp":
+        cfg.use_wrapper = True
+        cfg.install_args = "/qn /norestart"
+        cfg.detection = DetectionRule(type="registry",
+                                      key_path=f"HKEY_LOCAL_MACHINE\\{MARKER_KEY}\\{safe_name(name)}",
+                                      value_name="Version", registry_detection="exists")
+    else:  # scripts y otros
+        cfg.use_wrapper = True
+        hive = "HKEY_LOCAL_MACHINE"
+        cfg.detection = DetectionRule(type="registry",
+                                      key_path=f"{hive}\\{MARKER_KEY}\\{safe_name(name)}",
+                                      value_name="Version", registry_detection="exists")
+    cfg.install_command, cfg.uninstall_command = default_commands(cfg, analysis)
+    return cfg
+
+
+def default_commands(cfg: AppConfig, analysis: dict) -> tuple[str, str]:
+    kind = analysis.get("type")
+    setup = win_path(cfg.setup_file)
+    if cfg.use_wrapper:
+        ps = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File"
+        return f"{ps} .\\Install.ps1", f"{ps} .\\Uninstall.ps1"
+    if kind == "msi":
+        code = cfg.detection.product_code or analysis.get("product_code", "")
+        args = cfg.install_args or "/qn /norestart"
+        return (f'msiexec.exe /i "{setup}" {args}',
+                f"msiexec.exe /x {code} /qn /norestart" if code else "")
+    if kind == "exe":
+        return f'"{setup}" {cfg.install_args}'.strip(), ""
+    return f'"{setup}"', ""
+
+
+# --------------------------------------------------------------------------- scripts
+
+_PS_HEADER = r"""<#
+    {title}
+    Aplicación : {name} {version}
+    Generado por Intune Packager. Registro en:
+    %ProgramData%\Microsoft\IntuneManagementExtension\Logs\{safe}_{action}.log
+#>
+$ErrorActionPreference = 'Stop'
+
+# Intune ejecuta los comandos en un proceso de 32 bits: relanzamos en 64 bits si procede.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {{
+    $ps64 = Join-Path $env:WINDIR 'sysnative\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path $ps64) {{
+        & $ps64 -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @args
+        exit $LASTEXITCODE
+    }}
+}}
+
+$AppName    = {q_name}
+$AppVersion = {q_version}
+$SafeName   = {q_safe}
+$Here       = if ($PSScriptRoot) {{ $PSScriptRoot }} else {{ (Get-Location).Path }}
+$LogDir     = Join-Path $env:ProgramData 'Microsoft\IntuneManagementExtension\Logs'
+if (-not (Test-Path $LogDir)) {{ $LogDir = $env:TEMP }}
+$LogFile    = Join-Path $LogDir ('{{0}}_{action}.log' -f $SafeName)
+$MarkerRoot = {marker_root}
+$MarkerKey  = Join-Path $MarkerRoot ('{marker}\{{0}}' -f $SafeName)
+
+function Write-Log([string]$Message) {{
+    $line = '{{0:yyyy-MM-dd HH:mm:ss}}  {{1}}' -f (Get-Date), $Message
+    Write-Host $line
+    try {{ Add-Content -Path $LogFile -Value $line -Encoding UTF8 }} catch {{ }}
+}}
+
+function Invoke-Process([string]$FilePath, [string]$Arguments) {{
+    Write-Log ("Ejecutando: `"{{0}}`" {{1}}" -f $FilePath, $Arguments)
+    $p = if ([string]::IsNullOrWhiteSpace($Arguments)) {{
+        Start-Process -FilePath $FilePath -Wait -PassThru -WindowStyle Hidden
+    }} else {{
+        Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+    }}
+    Write-Log ("Código de salida: {{0}}" -f $p.ExitCode)
+    return [int]$p.ExitCode
+}}
+
+function Get-InstalledEntry([string]$Pattern) {{
+    $keys = @(
+{uninstall_keys}
+    )
+    Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.DisplayName -and $_.DisplayName -like $Pattern }}
+}}
+"""
+
+
+def _header(cfg: AppConfig, title: str, action: str) -> str:
+    name = cfg.display_name
+    marker_root = "'HKCU:\\'" if cfg.install_context == "user" else "'HKLM:\\'"
+    return _PS_HEADER.format(
+        title=title, name=name, version=cfg.version, safe=safe_name(name), action=action,
+        q_name=ps_quote(name), q_version=ps_quote(cfg.version), q_safe=ps_quote(safe_name(name)),
+        marker_root=marker_root, marker=MARKER_KEY,
+        uninstall_keys=",\n".join(f"        {ps_quote(k)}" for k in UNINSTALL_KEYS),
+    )
+
+
+_MARKER_SET = r"""
+    if ($ExitCode -in 0, 1707, 3010, 1641) {
+        New-Item -Path $MarkerKey -Force | Out-Null
+        Set-ItemProperty -Path $MarkerKey -Name 'Version' -Value $AppVersion
+        Set-ItemProperty -Path $MarkerKey -Name 'InstallDate' -Value (Get-Date -Format s)
+        Write-Log "Marcador de detección escrito en $MarkerKey"
+    }
+"""
+_MARKER_DEL = r"""
+    if ($ExitCode -in 0, 1707, 3010, 1641 -and (Test-Path $MarkerKey)) {
+        Remove-Item -Path $MarkerKey -Recurse -Force
+        Write-Log "Marcador de detección eliminado"
+    }
+"""
+
+
+def install_script(cfg: AppConfig, analysis: dict) -> str:
+    kind = analysis.get("type")
+    setup = ps_quote(win_path(cfg.setup_file))
+    args = ps_quote(cfg.install_args)
+    body = [f"    $Setup = Join-Path $Here {setup}",
+            "    if (-not (Test-Path $Setup)) { throw \"No se encuentra el instalador: $Setup\" }"]
+    if kind == "msi":
+        body.append(f"    $MsiLog = Join-Path $LogDir ('{{0}}_msi_install.log' -f $SafeName)")
+        body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/i \"{{0}}\" {{1}} /l*v \"{{2}}\"' -f $Setup, {args}, $MsiLog)")
+    elif kind == "msp":
+        body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/p \"{{0}}\" {{1}}' -f $Setup, {args})")
+    elif kind == "exe":
+        body.append(f"    $ExitCode = Invoke-Process $Setup {args}")
+    elif kind == "msix":
+        body += [
+            "    Write-Log 'Aprovisionando paquete MSIX para todos los usuarios'",
+            "    Add-AppxProvisionedPackage -Online -PackagePath $Setup -SkipLicense | Out-Null",
+            "    $ExitCode = 0",
+        ]
+    elif kind == "ps1":
+        body += [
+            f"    Write-Log 'Ejecutando script PowerShell'",
+            f"    $global:LASTEXITCODE = 0",
+            f"    & $Setup {cfg.install_args}".rstrip(),
+            "    $ExitCode = if ($LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }",
+        ]
+    elif kind == "cmd":
+        body.append(f"    $ExitCode = Invoke-Process 'cmd.exe' ('/c \"\"{{0}}\" {{1}}\"' -f $Setup, {args})")
+    elif kind == "vbs":
+        body.append(f"    $ExitCode = Invoke-Process 'cscript.exe' ('//nologo \"{{0}}\" {{1}}' -f $Setup, {args})")
+    elif kind == "reg":
+        body.append("    $ExitCode = Invoke-Process 'reg.exe' ('import \"{0}\"' -f $Setup)")
+    else:
+        body.append(f"    $ExitCode = Invoke-Process $Setup {args}")
+    if kind in SCRIPT_TYPES or kind == "msp" or cfg.detection.type == "registry" and MARKER_KEY in cfg.detection.key_path:
+        body.append(_MARKER_SET.rstrip("\n"))
+    return (_header(cfg, "Script de INSTALACIÓN", "Install")
+            + "\n$ExitCode = 0\ntry {\n    Write-Log \"=== Instalando $AppName $AppVersion ===\"\n"
+            + "\n".join(body)
+            + "\n}\ncatch {\n    Write-Log (\"ERROR: {0}\" -f $_.Exception.Message)\n    $ExitCode = 1603\n}\n"
+            + "Write-Log \"=== Fin (código $ExitCode) ===\"\nexit $ExitCode\n")
+
+
+def uninstall_script(cfg: AppConfig, analysis: dict) -> str:
+    kind = analysis.get("type")
+    pattern = ps_quote(cfg.detection.display_name_match or guess_display_match(cfg.display_name))
+    uargs = ps_quote(cfg.uninstall_args)
+    body: list[str] = []
+    if kind == "msi":
+        code = ps_quote(cfg.detection.product_code or analysis.get("product_code", ""))
+        body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/x {{0}} /qn /norestart' -f {code})")
+    elif kind == "msix":
+        ident = ps_quote(analysis.get("identity_name") or cfg.detection.display_name_match)
+        body += [
+            f"    $Identity = {ident}",
+            "    Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq $Identity |",
+            "        ForEach-Object { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName | Out-Null }",
+            "    Get-AppxPackage -AllUsers -Name $Identity | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -AllUsers }",
+            "    $ExitCode = 0",
+        ]
+    elif kind in ("exe", "msp", "unknown", "zip") or kind not in SCRIPT_TYPES:
+        body += [
+            f"    $Entries = @(Get-InstalledEntry {pattern})",
+            "    if ($Entries.Count -eq 0) { Write-Log 'La aplicación no está instalada.'; exit 0 }",
+            "    foreach ($e in $Entries) {",
+            "        Write-Log (\"Desinstalando: {0} {1}\" -f $e.DisplayName, $e.DisplayVersion)",
+            "        $cmd = if ($e.QuietUninstallString) { $e.QuietUninstallString } else { $e.UninstallString }",
+            "        if (-not $cmd) { Write-Log 'Sin UninstallString'; continue }",
+            "        if ($cmd -match '(?i)msiexec' -and $cmd -match '(\\{[0-9A-F-]{36}\\})') {",
+            "            $ExitCode = Invoke-Process 'msiexec.exe' ('/x {0} /qn /norestart' -f $Matches[1])",
+            "        } else {",
+            "            if ($cmd -match '^\\s*\"([^\"]+)\"\\s*(.*)$') { $exe = $Matches[1]; $rest = $Matches[2] }",
+            "            elseif ($cmd -match '^\\s*(\\S+\\.exe)\\s*(.*)$') { $exe = $Matches[1]; $rest = $Matches[2] }",
+            "            else { $exe = $cmd; $rest = '' }",
+            f"            $extra = if ($e.QuietUninstallString) {{ '' }} else {{ {uargs} }}",
+            "            $ExitCode = Invoke-Process $exe (\"$rest $extra\").Trim()",
+            "        }",
+            "    }",
+        ]
+    else:
+        # Scripts: buscamos un script de desinstalación incluido en el paquete
+        body += [
+            "    $UScript = Get-ChildItem -Path $Here -File | Where-Object { $_.Name -match '(?i)^uninst' -and $_.Name -ne 'Uninstall.ps1' } | Select-Object -First 1",
+            "    if ($UScript) {",
+            "        switch ($UScript.Extension.ToLower()) {",
+            "            '.ps1' { $global:LASTEXITCODE = 0; & $UScript.FullName; $ExitCode = if ($LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } }",
+            "            '.vbs' { $ExitCode = Invoke-Process 'cscript.exe' ('//nologo \"{0}\"' -f $UScript.FullName) }",
+            "            '.reg' { $ExitCode = Invoke-Process 'reg.exe' ('import \"{0}\"' -f $UScript.FullName) }",
+            "            default { $ExitCode = Invoke-Process 'cmd.exe' ('/c \"\"{0}\"\"' -f $UScript.FullName) }",
+            "        }",
+            "    } else {",
+            "        Write-Log 'AVISO: no hay script de desinstalación (uninstall.*) en el paquete; solo se elimina el marcador.'",
+            "        $ExitCode = 0",
+            "    }",
+        ]
+    if kind in SCRIPT_TYPES or kind == "msp" or cfg.detection.type == "registry" and MARKER_KEY in cfg.detection.key_path:
+        body.append(_MARKER_DEL.rstrip("\n"))
+    return (_header(cfg, "Script de DESINSTALACIÓN", "Uninstall")
+            + "\n$ExitCode = 0\ntry {\n    Write-Log \"=== Desinstalando $AppName ===\"\n"
+            + "\n".join(body)
+            + "\n}\ncatch {\n    Write-Log (\"ERROR: {0}\" -f $_.Exception.Message)\n    $ExitCode = 1603\n}\n"
+            + "Write-Log \"=== Fin (código $ExitCode) ===\"\nexit $ExitCode\n")
+
+
+def detection_script(cfg: AppConfig, analysis: dict) -> str:
+    if cfg.detection.script.strip():
+        return cfg.detection.script.strip() + "\n"
+    d = cfg.detection
+    version = ps_quote(d.product_version or "")
+    if analysis.get("type") == "msix":
+        ident = ps_quote(analysis.get("identity_name") or d.display_name_match)
+        return f"""# Detección Intune (MSIX): salida por STDOUT + exit 0 = instalado
+$Identity = {ident}
+$MinVersion = {version}
+$pkg = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $Identity)
+if (-not $pkg) {{ $pkg = @(Get-AppxPackage -AllUsers -Name $Identity -ErrorAction SilentlyContinue) }}
+foreach ($p in $pkg) {{
+    if (-not $MinVersion -or [version]$p.Version -ge [version]$MinVersion) {{
+        Write-Output "Detectado $Identity $($p.Version)"
+        exit 0
+    }}
+}}
+exit 1
+"""
+    op = {"greaterThanOrEqual": "-ge", "equal": "-eq", "greaterThan": "-gt",
+          "notEqual": "-ne", "lessThan": "-lt", "lessThanOrEqual": "-le"}.get(d.version_operator, "")
+    pattern = ps_quote(d.display_name_match or guess_display_match(cfg.display_name))
+    keys = ",\n".join(f"    {ps_quote(k)}" for k in UNINSTALL_KEYS)
+    return f"""# Detección Intune: salida por STDOUT + exit 0 = instalado; cualquier otro caso = no instalado
+$Pattern    = {pattern}
+$Version    = {version}
+$Operator   = '{op}'
+$Keys = @(
+{keys}
+)
+$apps = Get-ItemProperty -Path $Keys -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.DisplayName -and $_.DisplayName -like $Pattern }}
+foreach ($a in $apps) {{
+    $ok = $true
+    if ($Operator -and $Version) {{
+        try {{
+            $v = (($a.DisplayVersion -replace '[^0-9.]', '').Trim('.'))
+            if ($v -notmatch '\\.') {{ $v = "$v.0" }}
+            $cmp = ([version]$v).CompareTo([version]$Version)
+            $ok = switch ($Operator) {{
+                '-eq' {{ $cmp -eq 0 }}  '-ne' {{ $cmp -ne 0 }}
+                '-gt' {{ $cmp -gt 0 }}  '-ge' {{ $cmp -ge 0 }}
+                '-lt' {{ $cmp -lt 0 }}  '-le' {{ $cmp -le 0 }}
+                default {{ $true }}
+            }}
+        }} catch {{ $ok = ($a.DisplayVersion -eq $Version) }}
+    }}
+    if ($ok) {{
+        Write-Output ("Detectado: {{0}} {{1}}" -f $a.DisplayName, $a.DisplayVersion)
+        exit 0
+    }}
+}}
+exit 1
+"""
+
+
+# --------------------------------------------------------------------------- Graph / módulo
+
+def graph_rules(cfg: AppConfig, analysis: dict) -> list[dict]:
+    d = cfg.detection
+    if d.type == "msi":
+        rule = {"@odata.type": "#microsoft.graph.win32LobAppProductCodeRule", "ruleType": "detection",
+                "productCode": d.product_code, "productVersionOperator": d.version_operator,
+                "productVersion": d.product_version if d.version_operator != "notConfigured" else None}
+    elif d.type == "file":
+        op = d.file_detection
+        rule = {"@odata.type": "#microsoft.graph.win32LobAppFileSystemRule", "ruleType": "detection",
+                "path": d.path, "fileOrFolderName": d.file_or_folder, "check32BitOn64System": d.check_32bit,
+                "operationType": op,
+                "operator": "greaterThanOrEqual" if op != "exists" else "notConfigured",
+                "comparisonValue": d.file_version or None}
+    elif d.type == "registry":
+        op = d.registry_detection
+        rule = {"@odata.type": "#microsoft.graph.win32LobAppRegistryRule", "ruleType": "detection",
+                "keyPath": d.key_path, "valueName": d.value_name or None,
+                "check32BitOn64System": d.check_32bit, "operationType": op,
+                "operator": "equal" if op in ("string", "integer") else
+                            ("greaterThanOrEqual" if op == "version" else "notConfigured"),
+                "comparisonValue": d.registry_value or None}
+    else:
+        script = detection_script(cfg, analysis)
+        rule = {"@odata.type": "#microsoft.graph.win32LobAppPowerShellScriptRule", "ruleType": "detection",
+                "displayName": None, "enforceSignatureCheck": False, "runAs32Bit": False,
+                "runAsAccount": None, "operationType": "notConfigured", "operator": "notConfigured",
+                "comparisonValue": None,
+                "scriptContent": base64.b64encode(script.encode("utf-8")).decode()}
+    return [rule]
+
+
+def graph_body(cfg: AppConfig, analysis: dict, intunewin_name: str) -> dict:
+    arch = {"x64": "x64", "x86": "x86", "arm64": "arm64", "x64x86": "x86,x64", "all": "x86,x64,arm64"}
+    msi = None
+    if analysis.get("type") == "msi":
+        msi = {"productCode": analysis.get("product_code"), "productVersion": analysis.get("product_version"),
+               "upgradeCode": analysis.get("upgrade_code"), "requiresReboot": bool(analysis.get("requires_reboot")),
+               "packageType": "perMachine" if analysis.get("execution_context") != "User" else "perUser",
+               "productName": analysis.get("product_name"), "publisher": analysis.get("manufacturer")}
+    return {
+        "@odata.type": "#microsoft.graph.win32LobApp",
+        "displayName": cfg.display_name,
+        "description": cfg.description or cfg.display_name,
+        "publisher": cfg.publisher,
+        "displayVersion": cfg.version,
+        "developer": cfg.developer, "owner": cfg.owner, "notes": cfg.notes,
+        "informationUrl": cfg.information_url or None, "privacyInformationUrl": cfg.privacy_url or None,
+        "isFeatured": False,
+        "fileName": intunewin_name,
+        "setupFilePath": win_path(cfg.setup_file),
+        "installCommandLine": cfg.install_command,
+        "uninstallCommandLine": cfg.uninstall_command,
+        "allowAvailableUninstall": cfg.allow_available_uninstall,
+        "applicableArchitectures": arch[cfg.architecture].replace("arm64", "").strip(",") or "x64",
+        "allowedArchitectures": arch[cfg.architecture],
+        "minimumSupportedWindowsRelease": OS_RELEASES.get(cfg.min_os, "21H2"),
+        "minimumFreeDiskSpaceInMB": cfg.min_disk_mb,
+        "minimumMemoryInMB": cfg.min_memory_mb,
+        "installExperience": {"@odata.type": "microsoft.graph.win32LobAppInstallExperience",
+                              "runAsAccount": cfg.install_context,
+                              "deviceRestartBehavior": cfg.restart_behavior,
+                              "maxRunTimeInMinutes": cfg.max_runtime},
+        "returnCodes": [{"@odata.type": "microsoft.graph.win32LobAppReturnCode",
+                         "returnCode": r.code, "type": r.type} for r in cfg.return_codes],
+        "rules": graph_rules(cfg, analysis),
+        "msiInformation": msi,
+    }
+
+
+def upload_script(cfg: AppConfig, analysis: dict, intunewin_name: str, has_icon: bool) -> str:
+    d = cfg.detection
+    if d.type == "msi":
+        det = f"$Detection = New-IntuneWin32AppDetectionRuleMSI -ProductCode {ps_quote(d.product_code)}"
+        if d.version_operator != "notConfigured" and d.product_version:
+            det += f" -ProductVersionOperator {ps_quote(d.version_operator)} -ProductVersion {ps_quote(d.product_version)}"
+    elif d.type == "file":
+        if d.file_detection == "version":
+            det = (f"$Detection = New-IntuneWin32AppDetectionRuleFile -Version -Path {ps_quote(d.path)} "
+                   f"-FileOrFolder {ps_quote(d.file_or_folder)} -Operator 'greaterThanOrEqual' "
+                   f"-VersionValue {ps_quote(d.file_version)} -Check32BitOn64System ${str(d.check_32bit).lower()}")
+        else:
+            det = (f"$Detection = New-IntuneWin32AppDetectionRuleFile -Existence -Path {ps_quote(d.path)} "
+                   f"-FileOrFolder {ps_quote(d.file_or_folder)} -DetectionType 'exists' "
+                   f"-Check32BitOn64System ${str(d.check_32bit).lower()}")
+    elif d.type == "registry":
+        if d.registry_detection == "version":
+            det = (f"$Detection = New-IntuneWin32AppDetectionRuleRegistry -VersionComparison "
+                   f"-KeyPath {ps_quote(d.key_path)} -ValueName {ps_quote(d.value_name)} "
+                   f"-VersionComparisonOperator 'greaterThanOrEqual' -VersionComparisonValue {ps_quote(d.registry_value)}")
+        elif d.registry_detection == "string":
+            det = (f"$Detection = New-IntuneWin32AppDetectionRuleRegistry -StringComparison "
+                   f"-KeyPath {ps_quote(d.key_path)} -ValueName {ps_quote(d.value_name)} "
+                   f"-StringComparisonOperator 'equal' -StringComparisonValue {ps_quote(d.registry_value)}")
+        else:
+            vn = f" -ValueName {ps_quote(d.value_name)}" if d.value_name else ""
+            det = (f"$Detection = New-IntuneWin32AppDetectionRuleRegistry -Existence "
+                   f"-KeyPath {ps_quote(d.key_path)}{vn} -DetectionType 'exists' "
+                   f"-Check32BitOn64System ${str(d.check_32bit).lower()}")
+    else:
+        det = ("$Detection = New-IntuneWin32AppDetectionRuleScript -ScriptFile (Join-Path $Here 'Detect.ps1') "
+               "-EnforceSignatureCheck $false -RunAs32Bit $false")
+    arch = {"x64": "x64", "x86": "x86", "arm64": "arm64", "x64x86": "x64x86", "all": "AllWithARM64"}[cfg.architecture]
+    req = f"$Requirement = New-IntuneWin32AppRequirementRule -Architecture {ps_quote(arch)} -MinimumSupportedWindowsRelease {ps_quote(cfg.min_os)}"
+    if cfg.min_disk_mb:
+        req += f" -MinimumFreeDiskSpaceInMB {cfg.min_disk_mb}"
+    if cfg.min_memory_mb:
+        req += f" -MinimumMemoryInMB {cfg.min_memory_mb}"
+    rc_lines = "\n".join(
+        f"    New-IntuneWin32AppReturnCode -ReturnCode {r.code} -Type {ps_quote(r.type)}"
+        for r in cfg.return_codes if r.code not in (0, 1707, 3010, 1641, 1618))
+    icon = "    Icon = New-IntuneWin32AppIcon -FilePath (Join-Path $Here 'icon.png')\n" if has_icon else ""
+    optional = ""
+    for k, v in (("Developer", cfg.developer), ("Owner", cfg.owner), ("Notes", cfg.notes),
+                 ("InformationURL", cfg.information_url), ("PrivacyURL", cfg.privacy_url)):
+        if v:
+            optional += f"    {k} = {ps_quote(v)}\n"
+    return f"""<#
+    Sube "{cfg.display_name}" a Microsoft Intune como aplicación Win32.
+    Requisitos: PowerShell 5.1+/7, módulo IntuneWin32App y permisos de administrador de Intune
+    (DeviceManagementApps.ReadWrite.All).
+    Uso:  .\\Upload-ToIntune.ps1 -TenantId contoso.onmicrosoft.com
+#>
+param(
+    [Parameter(Mandatory = ${'false' if cfg.tenant_id else 'true'})]
+    [string]$TenantId = {ps_quote(cfg.tenant_id)},
+    [string]$ClientId
+)
+$ErrorActionPreference = 'Stop'
+$Here = $PSScriptRoot
+
+if (-not (Get-Module -ListAvailable -Name IntuneWin32App)) {{
+    Write-Host 'Instalando el módulo IntuneWin32App...' -ForegroundColor Cyan
+    Install-Module -Name IntuneWin32App -Scope CurrentUser -Force -AllowClobber
+}}
+Import-Module IntuneWin32App
+
+if ($ClientId) {{ Connect-MSIntuneGraph -TenantID $TenantId -ClientID $ClientId -Interactive }}
+else {{ Connect-MSIntuneGraph -TenantID $TenantId -Interactive }}
+
+{det}
+{req}
+$ReturnCodes = @(
+{rc_lines}
+) | Where-Object {{ $_ }}
+
+$params = @{{
+    FilePath             = Join-Path $Here {ps_quote(intunewin_name)}
+    DisplayName          = {ps_quote(cfg.display_name)}
+    Description          = {ps_quote(cfg.description or cfg.display_name)}
+    Publisher            = {ps_quote(cfg.publisher or 'Desconocido')}
+    AppVersion           = {ps_quote(cfg.version)}
+    InstallExperience    = {ps_quote(cfg.install_context)}
+    RestartBehavior      = {ps_quote(cfg.restart_behavior)}
+    DetectionRule        = $Detection
+    RequirementRule      = $Requirement
+    InstallCommandLine   = {ps_quote(cfg.install_command)}
+    UninstallCommandLine = {ps_quote(cfg.uninstall_command)}
+    AllowAvailableUninstall = ${str(cfg.allow_available_uninstall).lower()}
+{optional}{icon}}}
+if ($ReturnCodes) {{ $params.ReturnCode = $ReturnCodes }}
+
+$app = Add-IntuneWin32App @params -Verbose
+Write-Host ("Aplicación creada: {{0}} ({{1}})" -f $app.displayName, $app.id) -ForegroundColor Green
+"""
+
+
+def sandbox_files(cfg: AppConfig, intunewin_name: str) -> tuple[str, str]:
+    """Devuelve (Test-InSandbox.wsb, Test-Package.ps1)."""
+    test_ps1 = f"""<#
+    Prueba de extremo a extremo del paquete .intunewin:
+    1. Descifra y extrae el .intunewin (igual que hace Intune)
+    2. Ejecuta el comando de instalación
+    3. Ejecuta la regla de detección
+    4. Ejecuta el comando de desinstalación y comprueba que deja de detectarse
+    Ejecutable en Windows Sandbox (Test-InSandbox.wsb) o en una VM de pruebas, como administrador.
+#>
+param([string]$PackagePath = (Join-Path $PSScriptRoot {ps_quote(intunewin_name)}),
+      [string]$WorkDir = (Join-Path $env:TEMP 'IntunePackagerTest'),
+      [switch]$SkipUninstall)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$Report = [ordered]@{{ App = {ps_quote(cfg.display_name)}; Steps = @() }}
+function Step($Name, $Ok, $Detail = '') {{
+    $Report.Steps += [pscustomobject]@{{ Name = $Name; Ok = [bool]$Ok; Detail = "$Detail" }}
+    $color = if ($Ok) {{ 'Green' }} else {{ 'Red' }}
+    Write-Host ("[{{0}}] {{1}} {{2}}" -f ($(if ($Ok) {{ 'OK' }} else {{ 'FALLO' }})), $Name, $Detail) -ForegroundColor $color
+}}
+
+if (Test-Path $WorkDir) {{ Remove-Item $WorkDir -Recurse -Force }}
+$null = New-Item -ItemType Directory -Path $WorkDir
+$outer = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
+try {{
+    $xmlEntry = $outer.GetEntry('IntuneWinPackage/Metadata/Detection.xml')
+    $sr = New-Object System.IO.StreamReader($xmlEntry.Open()); [xml]$meta = $sr.ReadToEnd(); $sr.Close()
+    $encPath = Join-Path $WorkDir 'content.bin'
+    $entry = $outer.GetEntry('IntuneWinPackage/Contents/IntunePackage.intunewin')
+    $in = $entry.Open(); $out = [System.IO.File]::Create($encPath); $in.CopyTo($out); $out.Close(); $in.Close()
+}} finally {{ $outer.Dispose() }}
+$info = $meta.ApplicationInfo.EncryptionInfo
+$key = [Convert]::FromBase64String($info.EncryptionKey)
+$iv  = [Convert]::FromBase64String($info.InitializationVector)
+$macKey = [Convert]::FromBase64String($info.MacKey)
+$bytes = [System.IO.File]::ReadAllBytes($encPath)
+$hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$macKey)
+$calc = $hmac.ComputeHash($bytes, 32, $bytes.Length - 32)
+Step 'HMAC del contenido' ([Convert]::ToBase64String($calc) -eq $info.Mac)
+$aes = [System.Security.Cryptography.Aes]::Create(); $aes.Key = $key; $aes.IV = $iv
+$aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
+$plain = $aes.CreateDecryptor().TransformFinalBlock($bytes, 48, $bytes.Length - 48)
+$sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($plain)
+Step 'SHA-256 del contenido' ([Convert]::ToBase64String($sha) -eq $info.FileDigest)
+$zipPath = Join-Path $WorkDir 'content.zip'; [System.IO.File]::WriteAllBytes($zipPath, $plain)
+$Content = Join-Path $WorkDir 'content'
+[System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $Content)
+Step 'Extracción' (Test-Path (Join-Path $Content $meta.ApplicationInfo.SetupFile)) $meta.ApplicationInfo.SetupFile
+
+function Invoke-Cmd([string]$CommandLine) {{
+    Push-Location $Content
+    try {{
+        $p = Start-Process -FilePath 'cmd.exe' -ArgumentList ('/c "{{0}}"' -f $CommandLine) -Wait -PassThru -WindowStyle Hidden
+        return $p.ExitCode
+    }} finally {{ Pop-Location }}
+}}
+function Test-Detected {{
+{_detection_ps_block(cfg)}
+}}
+$ok = @(0, 1707, 3010, 1641)
+Step 'Detección previa (no instalado)' (-not (Test-Detected))
+$t = Measure-Command {{ $code = Invoke-Cmd {ps_quote(cfg.install_command)} }}
+Step 'Instalación' ($code -in $ok) ("código $code, {{0:N0}} s" -f $t.TotalSeconds)
+Step 'Detección tras instalar' (Test-Detected)
+if (-not $SkipUninstall) {{
+    $code = Invoke-Cmd {ps_quote(cfg.uninstall_command)}
+    Step 'Desinstalación' ($code -in $ok) "código $code"
+    Step 'Detección tras desinstalar (no instalado)' (-not (Test-Detected))
+}}
+$Report.Passed = -not ($Report.Steps | Where-Object {{ -not $_.Ok }})
+$Report | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $PSScriptRoot 'sandbox-result.json') -Encoding UTF8
+if ($Report.Passed) {{ Write-Host 'PRUEBA SUPERADA' -ForegroundColor Green }} else {{ Write-Host 'PRUEBA FALLIDA' -ForegroundColor Red }}
+"""
+    wsb = """<Configuration>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>%PACKAGE_FOLDER%</HostFolder>
+      <SandboxFolder>C:\\Package</SandboxFolder>
+      <ReadOnly>false</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File C:\\Package\\Test-Package.ps1</Command>
+  </LogonCommand>
+  <MemoryInMB>4096</MemoryInMB>
+</Configuration>
+"""
+    return wsb, test_ps1
+
+
+SANDBOX_LAUNCHER = r"""@echo off
+rem Ajusta la carpeta mapeada al lugar donde esta este paquete y abre Windows Sandbox
+setlocal
+set "HERE=%~dp0"
+set "HERE=%HERE:~0,-1%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$f = Join-Path $env:HERE 'Test-InSandbox.wsb'; (Get-Content $f -Raw) -replace '<HostFolder>.*?</HostFolder>', ('<HostFolder>' + $env:HERE + '</HostFolder>') | Set-Content $f -Encoding UTF8"
+if not exist "%windir%\System32\WindowsSandbox.exe" (
+  echo Windows Sandbox no esta habilitado. Activalo con:
+  echo   Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All
+  pause
+  exit /b 1
+)
+start "" "%HERE%\Test-InSandbox.wsb"
+"""
+
+
+def _detection_ps_block(cfg: AppConfig) -> str:
+    d = cfg.detection
+    if d.type == "msi":
+        code = ps_quote(d.product_code)
+        return (f"    $c = {code}\n"
+                "    return [bool](Get-ItemProperty -Path @(\n"
+                "        \"HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\$c\",\n"
+                "        \"HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\$c\") -ErrorAction SilentlyContinue)")
+    if d.type == "file":
+        p = ps_quote(d.path.rstrip("\\") + "\\" + d.file_or_folder)
+        return f"    return Test-Path ([Environment]::ExpandEnvironmentVariables({p}))"
+    if d.type == "registry":
+        kp = d.key_path.replace("HKEY_LOCAL_MACHINE", "HKLM:").replace("HKEY_CURRENT_USER", "HKCU:")
+        if d.value_name:
+            return (f"    $v = Get-ItemProperty -Path {ps_quote(kp)} -Name {ps_quote(d.value_name)} -ErrorAction SilentlyContinue\n"
+                    "    return [bool]$v")
+        return f"    return Test-Path {ps_quote(kp)}"
+    return ("    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Detect.ps1')\n"
+            "    return ($LASTEXITCODE -eq 0 -and $out)")
+
+
+def readme(cfg: AppConfig, analysis: dict, intunewin_name: str, checks: list[dict]) -> str:
+    d = cfg.detection
+    det_desc = {
+        "msi": f"MSI · Código de producto `{d.product_code}`"
+               + (f" · Versión {d.version_operator} `{d.product_version}`" if d.version_operator != "notConfigured" else ""),
+        "file": f"Fichero · `{d.path}\\{d.file_or_folder}` ({d.file_detection})",
+        "registry": f"Registro · `{d.key_path}` valor `{d.value_name or '(clave)'}` ({d.registry_detection})",
+        "script": "Script personalizado · subir `Detect.ps1` (ejecutar como 64 bits, sin comprobar firma)",
+    }[d.type]
+    fails = [c for c in checks if c["status"] == "fail"]
+    warns = [c for c in checks if c["status"] == "warn"]
+    lines = [
+        f"# {cfg.display_name} {cfg.version}",
+        "",
+        "Paquete preparado por **Intune Packager**.",
+        "",
+        "## Contenido",
+        f"- `{intunewin_name}` – paquete cifrado para Intune",
+        "- `Upload-ToIntune.ps1` – crea la aplicación en Intune automáticamente (módulo IntuneWin32App)",
+        "- `win32LobApp.json` – cuerpo para Microsoft Graph (`POST /deviceAppManagement/mobileApps`)",
+        "- `Detect.ps1` – script de detección" if d.type == "script" else "- (detección nativa: sin script)",
+        "- `Test-InSandbox.wsb` + `Test-Package.ps1` – prueba de instalación/detección/desinstalación",
+        "- `Start-SandboxTest.cmd` – lanza la prueba en Windows Sandbox con un doble clic",
+        "- `report.json` – análisis y resultado de todas las pruebas",
+        "",
+        "## Valores para el portal de Intune (Apps › Windows › Agregar › Aplicación Win32)",
+        "",
+        "| Campo | Valor |", "|---|---|",
+        f"| Nombre | {cfg.display_name} |",
+        f"| Editor | {cfg.publisher} |",
+        f"| Versión | {cfg.version} |",
+        f"| Comando de instalación | `{cfg.install_command}` |",
+        f"| Comando de desinstalación | `{cfg.uninstall_command}` |",
+        f"| Comportamiento de instalación | {'Sistema' if cfg.install_context == 'system' else 'Usuario'} |",
+        f"| Reinicio del dispositivo | {cfg.restart_behavior} |",
+        f"| Arquitectura | {cfg.architecture} |",
+        f"| SO mínimo | {cfg.min_os} |",
+        f"| Detección | {det_desc} |",
+        f"| Códigos de retorno | {', '.join(f'{r.code}={r.type}' for r in cfg.return_codes)} |",
+        "",
+        "## Subida automática",
+        "```powershell",
+        "Set-ExecutionPolicy -Scope Process Bypass",
+        ".\\Upload-ToIntune.ps1 -TenantId contoso.onmicrosoft.com",
+        "```",
+        "",
+        "## Prueba en Windows Sandbox",
+        "Ejecuta `Start-SandboxTest.cmd` (requiere la característica *Windows Sandbox*). "
+        "El resultado queda en `sandbox-result.json`.",
+        "",
+        "## Resultado de las pruebas",
+        f"- Correctas: {sum(c['status'] == 'pass' for c in checks)}",
+        f"- Avisos: {len(warns)}",
+        f"- Errores: {len(fails)}",
+    ]
+    for c in fails + warns:
+        lines.append(f"  - **{c['status'].upper()}** {c['name']}: {c['detail']}")
+    return "\n".join(lines) + "\n"
+
+
+def dumps(obj) -> str:
+    return json.dumps(obj, indent=2, ensure_ascii=False)

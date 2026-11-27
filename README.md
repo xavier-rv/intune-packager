@@ -1,0 +1,37 @@
+# Intune Packager
+
+Aplicación web local que coge **cualquier instalador** y deja preparado todo lo necesario para publicarlo en **Microsoft Intune** como aplicación Win32.
+
+## Qué hace
+
+1. **Cargar**: arrastra ficheros, una carpeta o un ZIP. Admite `.exe`, `.msi`, `.msp`, `.msix/.appx`, `.ps1`, `.cmd/.bat`, `.vbs`, `.reg` y `.zip`.
+2. **Analizar**:
+   - EXE: versión, editor, arquitectura, nivel de elevación, firma Authenticode (firmante, emisor, caducidad) y framework del instalador (Inno Setup, NSIS, WiX Burn, InstallShield, Advanced Installer, Squirrel, InstallAware…) con sus parámetros silenciosos.
+   - MSI: ProductCode, UpgradeCode, PackageCode, versión, contexto (ALLUSERS), arquitectura, servicios y reinicio. Lo lee directamente, sin necesitar Windows.
+   - MSIX: identidad, editor y versión.
+3. **Configurar**: rellena automáticamente los comandos, la regla de detección (MSI, fichero, registro o script), los requisitos y los códigos de retorno. Muestra en directo los scripts que va a generar.
+4. **Probar**: más de 35 pruebas automáticas, entre ellas los límites de Intune (30 GB, 1024 caracteres por comando, MAX_PATH), la coherencia de contexto y arquitectura, que la detección sea válida, los códigos de retorno, que no se cuelen secretos, la firma y la sintaxis PowerShell. Un error bloquea el empaquetado.
+5. **Empaquetar**: crea el `.intunewin` (en formato compatible con IntuneWinAppUtil: AES-256-CBC más HMAC-SHA256), lo descifra de nuevo y lo **verifica**. Después genera:
+   - `Install.ps1` / `Uninstall.ps1`: wrapper con log en `IntuneManagementExtension\Logs`, relanzado en 64 bits y desinstalación automática a partir del registro.
+   - `Detect.ps1`: script de detección.
+   - `Upload-ToIntune.ps1`: crea la app en Intune con el módulo IntuneWin32App.
+   - `win32LobApp.json`: cuerpo para Microsoft Graph.
+   - `Start-SandboxTest.cmd` + `Test-InSandbox.wsb` + `Test-Package.ps1`: prueba completa en Windows Sandbox (descifra el paquete, instala, detecta, desinstala y vuelve a comprobar la detección).
+   - `README.md` con los valores para el portal y `report.json`.
+
+## Arranque (Windows)
+
+Requisito: Python 3.10 o superior. Haz doble clic en **`start.bat`**. La primera vez crea el entorno virtual e instala las dependencias; después abre http://127.0.0.1:8765.
+
+En Linux o macOS: `./start.sh`.
+
+Al ejecutarla en Windows se activan además la validación real de la firma (`Get-AuthenticodeSignature`), el análisis sintáctico de los scripts con PowerShell y el botón para lanzar Windows Sandbox.
+
+## Pruebas automatizadas
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+Cubren los analizadores (con un MSI real, EXEs con y sin firma y un MSIX), el formato `.intunewin` (con un descifrado independiente y la detección de manipulaciones), los generadores, todas las reglas de pre-flight y la API completa, incluida la protección contra path traversal y zip-slip.

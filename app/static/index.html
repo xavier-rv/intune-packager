@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Intune Packager</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='1' stop-color='%238b5cf6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M16 6l9 5v10l-9 5-9-5V11z' fill='none' stroke='white' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M7 11l9 5 9-5M16 16v10' fill='none' stroke='white' stroke-width='2.2' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="bg-glow" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32"><path d="M16 6l9 5v10l-9 5-9-5V11z"/><path d="M7 11l9 5 9-5M16 16v10"/></svg>
+    </div>
+    <div>
+      <div class="brand-name">Intune Packager</div>
+      <div class="brand-sub">Empaqueta cualquier instalador para Microsoft Intune</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <div id="sysBadges" class="sys-badges"></div>
+    <button class="btn ghost" id="btnHistory" title="Historial de paquetes">
+      <svg class="i" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>
+      <span>Historial</span>
+    </button>
+    <button class="btn ghost icon-only" id="btnTheme" title="Cambiar tema">
+      <svg class="i" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+    </button>
+  </div>
+</header>
+
+<nav class="stepper" id="stepper" aria-label="Pasos">
+  <button data-step="1" class="step active"><span class="dot">1</span><span class="lbl">Cargar</span></button>
+  <div class="bar"></div>
+  <button data-step="2" class="step" disabled><span class="dot">2</span><span class="lbl">Analizar</span></button>
+  <div class="bar"></div>
+  <button data-step="3" class="step" disabled><span class="dot">3</span><span class="lbl">Configurar</span></button>
+  <div class="bar"></div>
+  <button data-step="4" class="step" disabled><span class="dot">4</span><span class="lbl">Probar</span></button>
+  <div class="bar"></div>
+  <button data-step="5" class="step" disabled><span class="dot">5</span><span class="lbl">Empaquetar</span></button>
+</nav>
+
+<main class="container">
+
+  <!-- ============================ 1. CARGAR ============================ -->
+  <section class="panel" data-panel="1">
+    <div class="hero">
+      <h1>Arrastra tu instalador.<br><span class="grad">Nosotros preparamos el resto.</span></h1>
+      <p class="muted">Analizamos el ejecutable, detectamos parámetros silenciosos, generamos la regla de detección,
+        los scripts y el <code>.intunewin</code>, y lo validamos todo antes de que llegue a Intune.</p>
+    </div>
+    <div class="dropzone" id="dropzone" tabindex="0">
+      <div class="dz-inner">
+        <div class="dz-icon">
+          <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+        </div>
+        <div class="dz-title">Suelta aquí los ficheros o una carpeta</div>
+        <div class="dz-sub muted">El instalador principal y, si hace falta, sus ficheros auxiliares. Un ZIP se descomprime automáticamente.</div>
+        <div class="dz-buttons">
+          <label class="btn primary">
+            <input type="file" id="fileInput" multiple hidden>
+            <svg class="i" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>
+            Seleccionar archivos
+          </label>
+          <label class="btn">
+            <input type="file" id="folderInput" webkitdirectory directory multiple hidden>
+            <svg class="i" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            Seleccionar carpeta
+          </label>
+        </div>
+        <div class="chips">
+          <span class="chip">.exe</span><span class="chip">.msi</span><span class="chip">.msp</span>
+          <span class="chip">.msix / .appx</span><span class="chip">.ps1</span><span class="chip">.cmd / .bat</span>
+          <span class="chip">.vbs</span><span class="chip">.reg</span><span class="chip">.zip</span>
+        </div>
+      </div>
+      <div class="dz-progress hidden" id="uploadProgress">
+        <div class="dz-progress-label"><span id="uploadLabel">Subiendo…</span><span id="uploadPct">0%</span></div>
+        <div class="progress"><div class="progress-fill" id="uploadFill"></div></div>
+      </div>
+    </div>
+
+    <div class="features">
+      <div class="feature"><div class="f-ico c1"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></div>
+        <div><b>Análisis profundo</b><p>Versión, editor, arquitectura, firma Authenticode, ProductCode MSI y framework (Inno, NSIS, WiX, InstallShield…).</p></div></div>
+      <div class="feature"><div class="f-ico c2"><svg viewBox="0 0 24 24"><path d="M9 12l2 2 4-4"/><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/></svg></div>
+        <div><b>+35 pruebas automáticas</b><p>Límites de Intune, comandos, contexto, detección, códigos de retorno, rutas, secretos y sintaxis PowerShell.</p></div></div>
+      <div class="feature"><div class="f-ico c3"><svg viewBox="0 0 24 24"><path d="M21 16V8l-9-5-9 5v8l9 5z"/><path d="M3.3 7L12 12l8.7-5M12 22V12"/></svg></div>
+        <div><b>Paquete listo para subir</b><p><code>.intunewin</code> verificado, scripts, JSON de Graph, script de subida automática y prueba en Windows Sandbox.</p></div></div>
+    </div>
+  </section>
+
+  <!-- ============================ 2. ANALIZAR ============================ -->
+  <section class="panel hidden" data-panel="2">
+    <div class="grid-2">
+      <div class="card app-card">
+        <div class="app-head">
+          <div class="app-icon" id="appIcon"></div>
+          <div class="app-title">
+            <div class="eyebrow" id="aType">—</div>
+            <h2 id="aName">—</h2>
+            <div class="muted" id="aPublisher">—</div>
+          </div>
+          <div class="app-version" id="aVersion"></div>
+        </div>
+        <div class="pills" id="aPills"></div>
+        <dl class="kv" id="aDetails"></dl>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3>Contenido del paquete</h3>
+          <label class="btn small">
+            <input type="file" id="addFilesInput" multiple hidden>
+            <svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Añadir ficheros
+          </label>
+        </div>
+        <p class="muted small">Marca el fichero que Intune ejecutará como instalador. El resto se incluye en el paquete.</p>
+        <div class="file-list" id="fileList"></div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn ghost" data-goto="1">Empezar de nuevo</button>
+      <button class="btn primary" data-goto="3">Continuar a configuración
+        <svg class="i" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+    </div>
+  </section>
+
+  <!-- ============================ 3. CONFIGURAR ============================ -->
+  <section class="panel hidden" data-panel="3">
+    <div class="grid-config">
+      <div class="card">
+        <div class="tabs" id="cfgTabs">
+          <button class="tab active" data-tab="general">General</button>
+          <button class="tab" data-tab="program">Programa</button>
+          <button class="tab" data-tab="detection">Detección</button>
+          <button class="tab" data-tab="requirements">Requisitos</button>
+          <button class="tab" data-tab="codes">Códigos</button>
+        </div>
+        <form id="cfgForm" autocomplete="off" onsubmit="return false">
+          <div class="tab-body" data-body="general">
+            <div class="row">
+              <label class="field grow"><span>Nombre <em>*</em></span><input name="display_name" required></label>
+              <label class="field w-160"><span>Versión</span><input name="version" placeholder="1.0.0"></label>
+            </div>
+            <div class="row">
+              <label class="field grow"><span>Editor <em>*</em></span><input name="publisher" required></label>
+              <label class="field grow"><span>Categoría</span>
+                <select name="category">
+                  <option value="">—</option><option>Business</option><option>Productivity</option>
+                  <option>Development & Design</option><option>Computer management</option>
+                  <option>Collaboration & Social</option><option>Data management</option><option>Photos & Media</option>
+                </select></label>
+            </div>
+            <label class="field"><span>Descripción <em>*</em></span><textarea name="description" rows="3"></textarea></label>
+            <div class="row">
+              <label class="field grow"><span>Propietario</span><input name="owner"></label>
+              <label class="field grow"><span>Desarrollador</span><input name="developer"></label>
+            </div>
+            <div class="row">
+              <label class="field grow"><span>URL de información</span><input name="information_url" placeholder="https://"></label>
+              <label class="field grow"><span>URL de privacidad</span><input name="privacy_url" placeholder="https://"></label>
+            </div>
+            <label class="field"><span>Notas</span><input name="notes"></label>
+            <div class="row align-end">
+              <div class="field grow"><span>Logotipo (PNG, opcional)</span>
+                <label class="btn small"><input type="file" id="iconInput" accept="image/png" hidden>
+                  <svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>
+                  Subir logotipo</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-body hidden" data-body="program">
+            <label class="switch-row">
+              <input type="checkbox" name="use_wrapper" class="switch">
+              <div><b>Usar wrapper PowerShell</b>
+                <div class="muted small">Genera Install.ps1 / Uninstall.ps1 con registro en el log de Intune, relanzado en 64 bits y desinstalación automática desde el registro.</div></div>
+            </label>
+            <div class="row">
+              <label class="field grow"><span>Parámetros de instalación silenciosa</span><input name="install_args" class="mono"></label>
+              <label class="field grow"><span>Parámetros de desinstalación</span><input name="uninstall_args" class="mono"></label>
+            </div>
+            <div class="fw-hint" id="fwHint"></div>
+            <label class="field"><span>Comando de instalación <em>*</em>
+              <button type="button" class="link" id="btnRegen">Regenerar</button></span>
+              <input name="install_command" class="mono"></label>
+            <label class="field"><span>Comando de desinstalación <em>*</em></span><input name="uninstall_command" class="mono"></label>
+            <div class="row">
+              <label class="field grow"><span>Comportamiento de instalación</span>
+                <select name="install_context"><option value="system">Sistema</option><option value="user">Usuario</option></select></label>
+              <label class="field grow"><span>Reinicio del dispositivo</span>
+                <select name="restart_behavior">
+                  <option value="suppress">No hacer nada (suprimir)</option>
+                  <option value="basedOnReturnCode">Según código de retorno</option>
+                  <option value="allow">Permitir reinicio</option>
+                  <option value="force">Forzar reinicio</option>
+                </select></label>
+              <label class="field w-160"><span>Tiempo máx. (min)</span><input name="max_runtime" type="number" min="1" max="1440"></label>
+            </div>
+            <label class="switch-row">
+              <input type="checkbox" name="allow_available_uninstall" class="switch">
+              <div><b>Permitir desinstalar desde Portal de empresa</b></div>
+            </label>
+          </div>
+
+          <div class="tab-body hidden" data-body="detection">
+            <div class="seg" id="detSeg">
+              <button type="button" data-det="msi">MSI</button>
+              <button type="button" data-det="file">Fichero</button>
+              <button type="button" data-det="registry">Registro</button>
+              <button type="button" data-det="script">Script</button>
+            </div>
+            <div class="det-body" data-det-body="msi">
+              <label class="field"><span>Código de producto</span><input name="det.product_code" class="mono" placeholder="{00000000-0000-0000-0000-000000000000}"></label>
+              <div class="row">
+                <label class="field grow"><span>Comprobación de versión</span>
+                  <select name="det.version_operator">
+                    <option value="notConfigured">No configurado</option><option value="equal">Igual a</option>
+                    <option value="greaterThanOrEqual">Mayor o igual que</option><option value="greaterThan">Mayor que</option>
+                    <option value="notEqual">Distinto de</option><option value="lessThan">Menor que</option>
+                  </select></label>
+                <label class="field grow"><span>Versión</span><input name="det.product_version" class="mono"></label>
+              </div>
+            </div>
+            <div class="det-body hidden" data-det-body="file">
+              <label class="field"><span>Ruta</span><input name="det.path" class="mono" placeholder="%ProgramFiles%\Contoso"></label>
+              <label class="field"><span>Fichero o carpeta</span><input name="det.file_or_folder" class="mono" placeholder="app.exe"></label>
+              <div class="row">
+                <label class="field grow"><span>Método</span>
+                  <select name="det.file_detection"><option value="exists">Existe</option><option value="version">Versión ≥</option></select></label>
+                <label class="field grow"><span>Versión</span><input name="det.file_version" class="mono"></label>
+              </div>
+              <label class="check"><input type="checkbox" name="det.check_32bit"> Ruta de 32 bits en equipos de 64 bits</label>
+            </div>
+            <div class="det-body hidden" data-det-body="registry">
+              <label class="field"><span>Clave</span><input name="det.key_path" class="mono" placeholder="HKEY_LOCAL_MACHINE\SOFTWARE\Contoso"></label>
+              <div class="row">
+                <label class="field grow"><span>Nombre del valor</span><input name="det.value_name" class="mono"></label>
+                <label class="field grow"><span>Método</span>
+                  <select name="det.registry_detection">
+                    <option value="exists">Existe</option><option value="string">Cadena igual</option>
+                    <option value="version">Versión ≥</option><option value="integer">Entero igual</option>
+                  </select></label>
+              </div>
+              <label class="field"><span>Valor</span><input name="det.registry_value" class="mono"></label>
+              <label class="check"><input type="checkbox" name="det.check_32bit"> Clave de 32 bits en equipos de 64 bits</label>
+            </div>
+            <div class="det-body hidden" data-det-body="script">
+              <div class="row">
+                <label class="field grow"><span>DisplayName (patrón -like)</span><input name="det.display_name_match" class="mono" placeholder="Contoso App*"></label>
+                <label class="field w-160"><span>Versión mínima</span><input name="det.product_version" class="mono"></label>
+              </div>
+              <label class="field"><span>Script personalizado (opcional, sustituye al generado)</span>
+                <textarea name="det.script" rows="6" class="mono" placeholder="if (Test-Path 'C:\Program Files\App\app.exe') { Write-Output 'Instalado'; exit 0 }"></textarea></label>
+            </div>
+          </div>
+
+          <div class="tab-body hidden" data-body="requirements">
+            <div class="row">
+              <label class="field grow"><span>Arquitectura</span>
+                <select name="architecture">
+                  <option value="x64x86">x86 y x64</option><option value="x64">Solo x64</option>
+                  <option value="x86">Solo x86</option><option value="arm64">Solo ARM64</option><option value="all">Todas (incl. ARM64)</option>
+                </select></label>
+              <label class="field grow"><span>Sistema operativo mínimo</span>
+                <select name="min_os">
+                  <option value="W10_1809">Windows 10 1809</option><option value="W10_1909">Windows 10 1909</option>
+                  <option value="W10_2004">Windows 10 2004</option><option value="W10_20H2">Windows 10 20H2</option>
+                  <option value="W10_21H1">Windows 10 21H1</option><option value="W10_21H2">Windows 10 21H2</option>
+                  <option value="W10_22H2">Windows 10 22H2</option><option value="W11_21H2">Windows 11 21H2</option>
+                  <option value="W11_22H2">Windows 11 22H2</option><option value="W11_23H2">Windows 11 23H2</option>
+                  <option value="W11_24H2">Windows 11 24H2</option>
+                </select></label>
+            </div>
+            <div class="row">
+              <label class="field grow"><span>Espacio libre mínimo (MB)</span><input name="min_disk_mb" type="number" min="0"></label>
+              <label class="field grow"><span>Memoria mínima (MB)</span><input name="min_memory_mb" type="number" min="0"></label>
+            </div>
+            <label class="field"><span>Tenant (para el script de subida, opcional)</span><input name="tenant_id" placeholder="contoso.onmicrosoft.com"></label>
+          </div>
+
+          <div class="tab-body hidden" data-body="codes">
+            <table class="codes"><thead><tr><th>Código</th><th>Tipo</th><th></th></tr></thead><tbody id="codesBody"></tbody></table>
+            <button type="button" class="btn small" id="btnAddCode">
+              <svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Añadir código</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card preview-card">
+        <div class="card-head">
+          <h3>Vista previa</h3>
+          <button class="btn small ghost" id="btnCopyPreview">
+            <svg class="i" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>Copiar</button>
+        </div>
+        <div class="tabs small" id="previewTabs"></div>
+        <pre class="code" id="previewCode"></pre>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn ghost" data-goto="2">Atrás</button>
+      <button class="btn primary" data-goto="4">Ejecutar pruebas
+        <svg class="i" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+    </div>
+  </section>
+
+  <!-- ============================ 4. PROBAR ============================ -->
+  <section class="panel hidden" data-panel="4">
+    <div class="grid-tests">
+      <div class="card score-card">
+        <div class="ring" id="scoreRing">
+          <svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" class="ring-bg"/><circle cx="60" cy="60" r="52" class="ring-fg" id="ringFg"/></svg>
+          <div class="ring-text"><span id="scoreVal">0</span><small>/100</small></div>
+        </div>
+        <div class="score-label" id="scoreLabel">—</div>
+        <div class="counts">
+          <button class="count pass" data-filter="pass"><b id="cPass">0</b><span>Correctas</span></button>
+          <button class="count warn" data-filter="warn"><b id="cWarn">0</b><span>Avisos</span></button>
+          <button class="count fail" data-filter="fail"><b id="cFail">0</b><span>Errores</span></button>
+          <button class="count info" data-filter="info"><b id="cInfo">0</b><span>Info</span></button>
+        </div>
+        <button class="btn small ghost w-full" id="btnRecheck">
+          <svg class="i" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>Repetir pruebas</button>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Resultados</h3><button class="link" id="btnShowAll">Mostrar todo</button></div>
+        <div id="checkList" class="check-list"></div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn ghost" data-goto="3">Ajustar configuración</button>
+      <button class="btn primary" id="btnToBuild" data-goto="5">Generar paquete
+        <svg class="i" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+    </div>
+  </section>
+
+  <!-- ============================ 5. EMPAQUETAR ============================ -->
+  <section class="panel hidden" data-panel="5">
+    <div class="card build-card" id="buildRunning">
+      <div class="spinner-cube"><div></div><div></div><div></div><div></div></div>
+      <h2>Generando el paquete…</h2>
+      <p class="muted" id="buildPhase">Preparando contenido</p>
+    </div>
+    <div id="buildDone" class="hidden">
+      <div class="card success-card">
+        <div class="success-icon"><svg viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg></div>
+        <div class="grow">
+          <h2 id="doneTitle">Paquete listo</h2>
+          <p class="muted" id="doneSub"></p>
+        </div>
+        <div class="dl-buttons">
+          <a class="btn primary" id="dlBundle" href="#">
+            <svg class="i" viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M4 20h16"/></svg>Descargar todo (.zip)</a>
+          <a class="btn" id="dlIntunewin" href="#">
+            <svg class="i" viewBox="0 0 24 24"><path d="M21 16V8l-9-5-9 5v8l9 5z"/></svg>Solo .intunewin</a>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Verificación del .intunewin</h3>
+          <p class="muted small">El paquete se ha descifrado y comprobado de nuevo tal como lo hará Intune.</p>
+          <ul class="verify-list" id="verifyList"></ul>
+        </div>
+        <div class="card">
+          <h3>Ficheros generados</h3>
+          <div class="out-files" id="outFiles"></div>
+          <div id="sandboxBox" class="sandbox-box"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Siguientes pasos</h3>
+        <ol class="next-steps">
+          <li><b>Prueba el paquete</b> en Windows Sandbox o en una VM: ejecuta <code>Start-SandboxTest.cmd</code>. Se instala, se comprueba la detección y se desinstala automáticamente.</li>
+          <li><b>Súbelo a Intune</b> automáticamente con PowerShell:
+            <div class="cmd-copy"><code id="uploadCmd">.\Upload-ToIntune.ps1 -TenantId contoso.onmicrosoft.com</code>
+              <button class="btn small ghost" data-copy="uploadCmd">Copiar</button></div>
+            o manualmente en <i>Intune › Aplicaciones › Windows › Agregar › Aplicación Win32</i> con los valores del <code>README.md</code>.</li>
+          <li><b>Asigna</b> la aplicación a un grupo piloto antes del despliegue general.</li>
+        </ol>
+      </div>
+      <div class="actions">
+        <button class="btn ghost" data-goto="3">Modificar y regenerar</button>
+        <button class="btn" id="btnNew">
+          <svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Nuevo paquete</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-head"><h3>Historial</h3><button class="btn ghost icon-only" id="btnCloseDrawer" title="Cerrar">
+    <svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <div id="historyList" class="history-list"></div>
+</aside>
+<div class="scrim" id="scrim"></div>
+<div class="toasts" id="toasts"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
