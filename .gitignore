@@ -5,3 +5,5 @@ data/
 .pytest_cache/
 dist/
 build/
+.build-venv/
+*.spec.bak

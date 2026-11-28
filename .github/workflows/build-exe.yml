@@ -1,0 +1,53 @@
+name: Compilar IntunePackager.exe
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Dependencias
+        run: python -m pip install -r requirements-dev.txt pyinstaller
+
+      - name: Pruebas (incluye sintaxis PowerShell real de Windows)
+        run: python -m pytest -q --ignore=tests/test_ui.py
+
+      - name: Compilar .exe
+        run: pyinstaller packaging/IntunePackager.spec --noconfirm --clean
+
+      - name: Prueba de humo del .exe
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\IntunePackager.exe -ArgumentList '--no-browser','--port','8799' -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+              Start-Sleep 1
+              try { $r = Invoke-RestMethod http://127.0.0.1:8799/api/system; $ok = $true } catch { }
+            }
+            if (-not $ok) { throw 'El .exe no arrancó' }
+            "Plataforma: $($r.platform)  PowerShell: $($r.powershell)"
+            $res = curl.exe -s -F "files=@tests/fixtures/sample.msi" http://127.0.0.1:8799/api/jobs | ConvertFrom-Json
+            if ($res.summary.verdict -ne 'apto') { throw "Veredicto inesperado: $($res.summary.verdict)" }
+            "Análisis OK: $($res.analysis.product_name) -> $($res.summary.verdict)"
+          } finally { Stop-Process -Id $p.Id -Force }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IntunePackager
+          path: dist/IntunePackager.exe
+
+      - name: Publicar release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/IntunePackager.exe

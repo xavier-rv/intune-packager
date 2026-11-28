@@ -19,11 +19,18 @@ Aplicación web local que coge **cualquier instalador** y deja preparado todo lo
    - `Start-SandboxTest.cmd` + `Test-InSandbox.wsb` + `Test-Package.ps1`: prueba completa en Windows Sandbox (descifra el paquete, instala, detecta, desinstala y vuelve a comprobar la detección).
    - `README.md` con los valores para el portal y `report.json`.
 
-## Arranque (Windows)
+## Arranque
 
-Requisito: Python 3.10 o superior. Haz doble clic en **`start.bat`**. La primera vez crea el entorno virtual e instala las dependencias; después abre http://127.0.0.1:8765.
+### Con el ejecutable (recomendado)
+Haz doble clic en **`IntunePackager.exe`**. No necesita Python ni instalación: abre el navegador con la aplicación y, al cerrar la ventana, se sale. Los datos se guardan en `%LOCALAPPDATA%\IntunePackager`.
 
-En Linux o macOS: `./start.sh`.
+### Cómo se genera `IntunePackager.exe`
+- **En cualquier Windows con Python 3.10 o superior:** doble clic en `build_exe.bat`. El resultado queda en `dist\IntunePackager.exe` y se puede copiar a cualquier otro equipo, que ya no necesitará Python.
+- **Automáticamente en GitHub:** el workflow `.github/workflows/build-exe.yml` lo compila en Windows en cada push. Antes pasa todas las pruebas (incluida la sintaxis PowerShell real) y una prueba de humo del propio `.exe`. El resultado se descarga como artefacto, o como release si creas una etiqueta `v*`.
+
+### Sin compilar
+- **Windows:** `start.bat` (necesita Python 3.10 o superior).
+- **Linux o macOS:** `./start.sh`.
 
 Al ejecutarla en Windows se activan además la validación real de la firma (`Get-AuthenticodeSignature`), el análisis sintáctico de los scripts con PowerShell y el botón para lanzar Windows Sandbox.
 

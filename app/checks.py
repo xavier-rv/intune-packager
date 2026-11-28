@@ -26,6 +26,10 @@ CONTENT_LOG_BLOCKLIST = (".pfx", ".pem", ".key", ".kdbx", ".env")
 SUPPORTED_SETUP = ("exe", "msi", "msp", "msix", "ps1", "cmd", "vbs", "reg")
 
 
+# En Windows, evitar que cada llamada a PowerShell abra una ventana de consola
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
 class CheckList:
     def __init__(self):
         self.items: list[dict] = []
@@ -304,7 +308,7 @@ def powershell_syntax(cfg: AppConfig, analysis: dict) -> list[str] | None:
         try:
             out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                                   "-File", str(checker / "parse.ps1"), tmp],
-                                 capture_output=True, text=True, timeout=60)
+                                 capture_output=True, text=True, timeout=60, **NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired):
             return None
         errors = [ln for ln in out.stdout.splitlines() if ln.strip()]
@@ -321,7 +325,7 @@ def windows_signature_status(path: Path) -> str | None:
         lit = str(path).replace("'", "''")
         out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command",
                               f"(Get-AuthenticodeSignature -LiteralPath '{lit}').Status.ToString()"],
-                             capture_output=True, text=True, timeout=30)
+                             capture_output=True, text=True, timeout=30, **NO_WINDOW)
         return out.stdout.strip() or None
     except (OSError, subprocess.TimeoutExpired):
         return None
