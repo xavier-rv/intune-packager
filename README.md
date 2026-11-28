@@ -34,4 +34,12 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Cubren los analizadores (con un MSI real, EXEs con y sin firma y un MSIX), el formato `.intunewin` (con un descifrado independiente y la detección de manipulaciones), los generadores, todas las reglas de pre-flight y la API completa, incluida la protección contra path traversal y zip-slip.
+Más de 220 pruebas:
+
+- **Analizadores**: MSI real, EXE con y sin firma, MSIX, scripts y ficheros corruptos.
+- **Formato `.intunewin`**: descifrado con una implementación independiente, detección de manipulaciones y ficheros grandes.
+- **Pre-flight**: todas las reglas de comprobación.
+- **API completa**: incluida la protección contra path traversal y zip-slip.
+- **Estructura de todos los scripts PowerShell** en todas las combinaciones de instalador, detección, wrapper y contexto, con nombres hostiles y pruebas de inyección de código.
+- **Sintaxis real con PowerShell**: se ejecuta solo si hay `pwsh` o `powershell` instalado.
+- **Interfaz en navegador real**: requiere `pip install playwright` y `playwright install chromium`.

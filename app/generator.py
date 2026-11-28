@@ -34,6 +34,12 @@ def ps_quote(s: str) -> str:
     return "'" + (s or "").replace("'", "''") + "'"
 
 
+def ps_comment(s: str) -> str:
+    """Texto seguro dentro de un comentario PowerShell: sin delimitadores de bloque ni saltos de línea."""
+    s = re.sub(r"[\r\n\u0085\u2028\u2029]+", " ", s or "")
+    return s.replace("#>", "# >").replace("<#", "< #")
+
+
 def win_path(rel: str) -> str:
     return str(PureWindowsPath(rel))
 
@@ -172,7 +178,7 @@ def _header(cfg: AppConfig, title: str, action: str) -> str:
     name = cfg.display_name
     marker_root = "'HKCU:\\'" if cfg.install_context == "user" else "'HKLM:\\'"
     return _PS_HEADER.format(
-        title=title, name=name, version=cfg.version, safe=safe_name(name), action=action,
+        title=title, name=ps_comment(name), version=ps_comment(cfg.version), safe=safe_name(name), action=action,
         q_name=ps_quote(name), q_version=ps_quote(cfg.version), q_safe=ps_quote(safe_name(name)),
         marker_root=marker_root, marker=MARKER_KEY,
         uninstall_keys=",\n".join(f"        {ps_quote(k)}" for k in UNINSTALL_KEYS),
@@ -202,7 +208,7 @@ def install_script(cfg: AppConfig, analysis: dict) -> str:
     body = [f"    $Setup = Join-Path $Here {setup}",
             "    if (-not (Test-Path $Setup)) { throw \"No se encuentra el instalador: $Setup\" }"]
     if kind == "msi":
-        body.append(f"    $MsiLog = Join-Path $LogDir ('{{0}}_msi_install.log' -f $SafeName)")
+        body.append("    $MsiLog = Join-Path $LogDir ('{0}_msi_install.log' -f $SafeName)")
         body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/i \"{{0}}\" {{1}} /l*v \"{{2}}\"' -f $Setup, {args}, $MsiLog)")
     elif kind == "msp":
         body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/p \"{{0}}\" {{1}}' -f $Setup, {args})")
@@ -216,8 +222,8 @@ def install_script(cfg: AppConfig, analysis: dict) -> str:
         ]
     elif kind == "ps1":
         body += [
-            f"    Write-Log 'Ejecutando script PowerShell'",
-            f"    $global:LASTEXITCODE = 0",
+            "    Write-Log 'Ejecutando script PowerShell'",
+            "    $global:LASTEXITCODE = 0",
             f"    & $Setup {cfg.install_args}".rstrip(),
             "    $ExitCode = if ($LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }",
         ]
@@ -475,7 +481,7 @@ def upload_script(cfg: AppConfig, analysis: dict, intunewin_name: str, has_icon:
         if v:
             optional += f"    {k} = {ps_quote(v)}\n"
     return f"""<#
-    Sube "{cfg.display_name}" a Microsoft Intune como aplicación Win32.
+    Sube "{ps_comment(cfg.display_name)}" a Microsoft Intune como aplicación Win32.
     Requisitos: PowerShell 5.1+/7, módulo IntuneWin32App y permisos de administrador de Intune
     (DeviceManagementApps.ReadWrite.All).
     Uso:  .\\Upload-ToIntune.ps1 -TenantId contoso.onmicrosoft.com

@@ -165,3 +165,23 @@ def test_sandbox_not_windows(client, fixtures):
     r = client.post(f"/api/jobs/{job['id']}/sandbox")
     if os.name != "nt":
         assert r.status_code == 400
+
+
+def test_generated_windows_files_format(client, fixtures):
+    import json
+    from xml.etree import ElementTree as ET
+    job = upload(client, ("signed_setup.exe", fixtures / "signed_setup.exe")).json()
+    client.post(f"/api/jobs/{job['id']}/build", json=job["config"])
+    get = lambda n: client.get(f"/api/jobs/{job['id']}/download/{n}").content  # noqa: E731
+    cmd = get("Start-SandboxTest.cmd")
+    cmd.decode("ascii")                                   # cmd.exe no soporta UTF-8 sin chcp
+    assert b"\r\n" in cmd and b"\n" not in cmd.replace(b"\r\n", b"")
+    wsb = ET.fromstring(get("Test-InSandbox.wsb"))
+    assert wsb.find("MappedFolders/MappedFolder/SandboxFolder").text == "C:\\Package"
+    assert "Test-Package.ps1" in wsb.find("LogonCommand/Command").text
+    for ps in ("Detect.ps1", "Upload-ToIntune.ps1", "Test-Package.ps1"):
+        assert get(ps).startswith(b"\xef\xbb\xbf"), f"{ps} sin BOM: PowerShell 5.1 leería mal los acentos"
+    report = json.loads(get("report.json"))
+    assert report["verification"]["ok"] and report["summary"]["fail"] == 0
+    body = json.loads(get("win32LobApp.json"))
+    assert body["fileName"] == "signed_setup.intunewin"
