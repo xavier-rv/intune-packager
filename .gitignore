@@ -7,3 +7,4 @@ dist/
 build/
 .build-venv/
 *.spec.bak
+intune-packager.zip
