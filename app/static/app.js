@@ -153,6 +153,7 @@
     const fill = $("#uploadFill");
     fill.classList.remove("indeterminate");
     $("#uploadLabel").textContent = `Subiendo ${files.length} fichero(s) · ${human(total)}`;
+    const t0 = performance.now();
     try {
       const data = await xhrUpload("/api/jobs", fd, (p) => {
         fill.style.width = Math.round(p * 100) + "%";
@@ -160,6 +161,7 @@
         if (p >= 1) { $("#uploadLabel").textContent = "Analizando instalador…"; fill.classList.add("indeterminate"); $("#uploadPct").textContent = ""; }
       });
       state.job = data.id;
+      state.elapsed = (performance.now() - t0) / 1000;
       applyAnalysis(data);
       if (data.expanded_zip) toast("ZIP descomprimido: su contenido es la carpeta del paquete", "ok");
       state.maxStep = 2;
@@ -177,9 +179,10 @@
     state.analysis = data.analysis;
     state.config = data.config;
     state.files = data.files || state.files;
-    state.checks = null; state.build = null;
+    state.checks = data.checks || null; state.summary = data.summary || null; state.build = null;
     renderAnalysis();
     fillForm(state.config);
+    renderVerdict($("#verdict2"), state.summary, true);
   }
 
   function renderAnalysis() {
@@ -404,8 +407,31 @@
       renderChecks();
     } catch (err) { toast(err.message, "error"); $("#checkList").innerHTML = `<div class="empty">${esc(err.message)}</div>`; }
   }
+  const VERDICTS = {
+    apto: ["ok", "✓", "Se puede subir a Intune", "Todas las comprobaciones son correctas."],
+    apto_con_avisos: ["warn", "!", "Se puede subir a Intune", "Hay avisos que conviene revisar, pero no impiden la subida."],
+    no_apto: ["bad", "✕", "Todavía no se puede subir a Intune", "Corrige estos puntos en «Configurar» y vuelve a probar:"],
+  };
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const OPS = { equal: "igual a", notEqual: "distinta de", greaterThanOrEqual: "mayor o igual que", greaterThan: "mayor que",
+                lessThan: "menor que", lessThanOrEqual: "menor o igual que" };
+  function renderVerdict(el, s, initial = false) {
+    if (!s || !s.verdict) { el.innerHTML = ""; return; }
+    const [cls, icon, title, sub] = VERDICTS[s.verdict];
+    const list = (s.verdict === "no_apto" ? s.blockers : s.warnings || []).slice(0, 6);
+    const extra = initial && s.verdict === "no_apto" ? " (con la configuración sugerida)" : "";
+    el.className = "verdict " + cls;
+    el.innerHTML = `<div class="v-icon">${icon}</div>
+      <div class="v-main"><div class="v-title" data-verdict="${s.verdict}">${title}${extra}</div>
+        <div class="v-sub">${sub} ${plural(s.pass, "comprobación correcta", "comprobaciones correctas")} · ${plural(s.warn, "aviso", "avisos")} · ${plural(s.fail, "error", "errores")}.</div>
+        ${list.length ? `<ul>${list.map((b) => `<li><b>${esc(b.name)}</b> <span>— ${esc(b.detail)}</span></li>`).join("")}</ul>` : ""}
+      </div>
+      ${initial && state.elapsed ? `<div class="v-time" title="Subida + análisis + comprobaciones">⏱ ${state.elapsed < 0.1 ? "< 0,1" : state.elapsed.toFixed(1).replace(".", ",")} s</div>` : ""}`;
+  }
+
   function renderChecks() {
     const s = state.summary;
+    renderVerdict($("#verdict4"), s);
     $("#cPass").textContent = s.pass; $("#cWarn").textContent = s.warn; $("#cFail").textContent = s.fail; $("#cInfo").textContent = s.info;
     const ring = $("#ringFg");
     ring.style.stroke = s.fail ? "var(--fail)" : s.warn ? "var(--warn)" : "var(--pass)";
@@ -480,7 +506,40 @@
       : `<div class="hint">Para la prueba real de instalación, descarga el ZIP en un Windows 10/11 Pro o Enterprise y ejecuta <code>Start-SandboxTest.cmd</code>.</div>`;
     const sb = $("#btnSandbox");
     if (sb) sb.onclick = async () => { try { toast((await api(`/api/jobs/${state.job}/sandbox`, { body: {} })).message, "ok"); } catch (err) { toast(err.message, "error"); } };
+    renderPortal(b.intunewin);
     toast(v.ok ? "Paquete generado y verificado" : "Verificación fallida", v.ok ? "ok" : "error");
+  }
+  function renderPortal(intunewin) {
+    const c = state.config, d = c.detection;
+    const ctx = { system: "Sistema", user: "Usuario" };
+    const rb = { suppress: "No hacer nada", allow: "Intune forzará un reinicio obligatorio del dispositivo",
+                 basedOnReturnCode: "Determinar el comportamiento en función de los códigos de retorno", force: "Intune forzará un reinicio obligatorio" };
+    const arch = { x64: "64 bits", x86: "32 bits", arm64: "ARM64", x64x86: "32 y 64 bits", all: "Todas" };
+    const os = $('[name="min_os"]').selectedOptions[0]?.textContent || c.min_os;
+    const det = {
+      msi: `MSI · Código de producto ${d.product_code}${d.version_operator !== "notConfigured" ? ` · versión ${OPS[d.version_operator] || d.version_operator} ${d.product_version}` : ""}`,
+      file: `Archivo · ${d.path} › ${d.file_or_folder} · ${d.file_detection === "exists" ? "existe" : "versión ≥ " + d.file_version}`,
+      registry: `Registro · ${d.key_path}${d.value_name ? " › " + d.value_name : ""} · ${d.registry_detection}${d.registry_value ? " " + d.registry_value : ""}`,
+      script: "Usar un script de detección personalizado · subir Detect.ps1 (ejecutar como 64 bits: Sí, comprobar firma: No)",
+    }[d.type];
+    const rows = [
+      ["Archivo del paquete de la aplicación", intunewin],
+      ["Nombre", c.display_name], ["Descripción", c.description], ["Editor", c.publisher], ["Versión de la aplicación", c.version],
+      ["Categoría", c.category], ["Dirección URL de información", c.information_url], ["Dirección URL de privacidad", c.privacy_url],
+      ["Desarrollador", c.developer], ["Propietario", c.owner], ["Notas", c.notes],
+      ["Comando de instalación", c.install_command], ["Comando de desinstalación", c.uninstall_command],
+      ["Permitir desinstalación disponible", c.allow_available_uninstall ? "Sí" : "No"],
+      ["Comportamiento de instalación", ctx[c.install_context]],
+      ["Comportamiento de reinicio del dispositivo", rb[c.restart_behavior]],
+      ["Arquitectura del sistema operativo", arch[c.architecture]], ["Sistema operativo mínimo", os],
+      ["Espacio en disco necesario (MB)", c.min_disk_mb], ["Memoria física necesaria (MB)", c.min_memory_mb],
+      ["Reglas de detección", det],
+      ["Códigos de retorno", c.return_codes.map((r) => `${r.code} = ${CODE_TYPES[r.type] || r.type}`).join(" · ")],
+    ].filter((r) => r[1] !== null && r[1] !== undefined && String(r[1]).trim() !== "");
+    $("#portalValues").innerHTML = rows.map(([k, v], i) => `<div class="pk">${esc(k)}</div><div class="pv" id="pv${i}">${esc(v)}</div>
+      <div class="pc"><button class="btn small ghost" data-copy-pv="pv${i}" title="Copiar">
+      <svg class="i" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>`).join("");
+    $$("[data-copy-pv]").forEach((b) => (b.onclick = () => navigator.clipboard?.writeText($("#" + b.dataset.copyPv).textContent).then(() => toast("Copiado", "ok"))));
   }
   $$("[data-copy]").forEach((b) => (b.onclick = () => navigator.clipboard?.writeText($("#" + b.dataset.copy).textContent).then(() => toast("Copiado", "ok"))));
 
@@ -513,14 +572,15 @@
     try {
       const j = await api(`/api/jobs/${id}`);
       state.job = id; state.files = j.files;
-      state.hasIcon = false;
+      state.hasIcon = false; state.elapsed = null;
       if (!j.analysis) { toast("Este trabajo no llegó a analizarse", "error"); return; }
       applyAnalysis({ analysis: j.analysis, config: j.config, files: j.files });
       fetch(`/api/jobs/${id}/icon`).then((r) => { state.hasIcon = r.ok; renderIcon(); }).catch(() => {});
-      if (j.checks) { state.checks = j.checks; state.summary = j.summary; }
-      state.maxStep = j.status === "built" ? 4 : j.checks ? 4 : 3;
-      goto(j.checks ? 4 : 2, { force: true });
-      if (j.checks) renderChecks();
+      if (j.checks) { state.checks = j.checks; state.summary = j.summary; renderVerdict($("#verdict2"), j.summary, true); }
+      const tested = ["checked", "built", "verify_failed"].includes(j.status);
+      state.maxStep = tested ? 4 : 3;
+      goto(tested ? 4 : 2, { force: true });
+      if (tested && j.checks) renderChecks();
     } catch (err) { toast(err.message, "error"); }
   }
 

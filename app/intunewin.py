@@ -41,6 +41,30 @@ def _b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
+# Formatos que ya vienen comprimidos: recomprimirlos solo cuesta tiempo
+COMPRESSED_EXT = {".cab", ".zip", ".7z", ".rar", ".gz", ".msix", ".appx", ".msixbundle", ".appxbundle",
+                  ".nupkg", ".jar", ".png", ".jpg", ".jpeg", ".mp4", ".iso", ".wim", ".esd", ".intunewin"}
+SAMPLE = 256 * 1024
+
+
+def is_compressible(path: Path) -> bool:
+    """Decide si merece la pena comprimir: muestrea el principio, la mitad y el final."""
+    if path.suffix.lower() in COMPRESSED_EXT:
+        return False
+    size = path.stat().st_size
+    if size < 64 * 1024:
+        return True
+    import zlib
+    raw = comp = 0
+    with open(path, "rb") as f:
+        for off in (0, size // 2, max(0, size - SAMPLE)):
+            f.seek(off)
+            chunk = f.read(SAMPLE)
+            raw += len(chunk)
+            comp += len(zlib.compress(chunk, 1))
+    return comp < raw * 0.9
+
+
 def zip_folder(source: Path, dest: Path) -> int:
     """Comprime el contenido de la carpeta (rutas relativas). Devuelve el tamaño."""
     with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6,
@@ -51,7 +75,10 @@ def zip_folder(source: Path, dest: Path) -> int:
                 if not any(p.iterdir()):
                     z.writestr(rel + "/", b"")
                 continue
-            z.write(p, rel)
+            if is_compressible(p):
+                z.write(p, rel, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+            else:
+                z.write(p, rel, compress_type=zipfile.ZIP_STORED)
     return dest.stat().st_size
 
 
@@ -189,31 +216,24 @@ def verify_intunewin(path: Path, expected_setup: str | None = None,
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            enc_path = tmp / "content.bin"
-            with outer.open(CONTENT_PATH) as src, open(enc_path, "wb") as dst:
-                for chunk in iter(lambda: src.read(CHUNK), b""):
-                    dst.write(chunk)
-            with open(enc_path, "rb") as f:
-                file_mac = f.read(32)
-                file_iv = f.read(16)
-                mac = hmac.new(mac_key, file_iv, hashlib.sha256)
-                for chunk in iter(lambda: f.read(CHUNK), b""):
-                    mac.update(chunk)
-            step("IV coincide con metadatos", file_iv == iv)
-            step("HMAC-SHA256 íntegro", hmac.compare_digest(mac.digest(), mac_expected)
-                 and hmac.compare_digest(file_mac, mac_expected))
-
             plain = tmp / "content.zip"
             decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
             unpadder = padding.PKCS7(128).unpadder()
             digest = hashlib.sha256()
+            # Una sola pasada: HMAC + descifrado + SHA-256 mientras se lee el contenedor
             try:
-                with open(enc_path, "rb") as f, open(plain, "wb") as out:
-                    f.seek(48)
+                with outer.open(CONTENT_PATH) as f, open(plain, "wb") as out:
+                    file_mac = f.read(32)
+                    file_iv = f.read(16)
+                    mac = hmac.new(mac_key, file_iv, hashlib.sha256)
                     for chunk in iter(lambda: f.read(CHUNK), b""):
+                        mac.update(chunk)
                         data = unpadder.update(decryptor.update(chunk))
                         digest.update(data)
                         out.write(data)
+                    step("IV coincide con metadatos", file_iv == iv)
+                    step("HMAC-SHA256 íntegro", hmac.compare_digest(mac.digest(), mac_expected)
+                         and hmac.compare_digest(file_mac, mac_expected))
                     data = unpadder.update(decryptor.finalize()) + unpadder.finalize()
                     digest.update(data)
                     out.write(data)

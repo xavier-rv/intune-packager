@@ -142,3 +142,46 @@ def test_special_chars_escaped(tmp_path):
     (src / "a&b.exe").write_bytes(b"MZ")
     pkg = build_intunewin(src, "a&b.exe", tmp_path / "out")
     assert verify_intunewin(pkg, expected_setup="a&b.exe")["ok"]
+
+
+def test_compression_is_adaptive(tmp_path):
+    from app.intunewin import is_compressible
+    rnd = tmp_path / "setup.bin"
+    rnd.write_bytes(os.urandom(2 * 1024 * 1024))
+    txt = tmp_path / "config.xml"
+    txt.write_text("<a>hola</a>\n" * 200_000)
+    cab = tmp_path / "data.cab"
+    cab.write_text("x" * 100_000)
+    assert not is_compressible(rnd)          # ya comprimido/aleatorio: se guarda tal cual
+    assert is_compressible(txt)              # texto: se comprime
+    assert not is_compressible(cab)          # extensión de formato comprimido
+    src = tmp_path / "src"
+    src.mkdir()
+    for p in (rnd, txt, cab):
+        p.rename(src / p.name)
+    out = tmp_path / "out" / "c.zip"
+    out.parent.mkdir()
+    from app.intunewin import zip_folder
+    zip_folder(src, out)
+    with zipfile.ZipFile(out) as z:
+        types = {i.filename: i.compress_type for i in z.infolist()}
+        assert z.testzip() is None
+    assert types == {"config.xml": zipfile.ZIP_DEFLATED, "data.cab": zipfile.ZIP_STORED,
+                     "setup.bin": zipfile.ZIP_STORED}
+
+
+def test_build_speed(tmp_path, fixtures):
+    """256 MB incompresibles deben empaquetarse y verificarse en pocos segundos."""
+    import time
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "setup.exe").write_bytes((fixtures / "nsis_setup.exe").read_bytes())
+    blk = os.urandom(8 * 1024 * 1024)
+    with open(src / "payload.cab", "wb") as f:
+        for _ in range(32):
+            f.write(blk)
+    t = time.perf_counter()
+    pkg = build_intunewin(src, "setup.exe", tmp_path / "out")
+    assert verify_intunewin(pkg)["ok"]
+    elapsed = time.perf_counter() - t
+    assert elapsed < 15, f"demasiado lento: {elapsed:.1f}s"

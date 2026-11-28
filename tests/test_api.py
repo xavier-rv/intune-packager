@@ -185,3 +185,26 @@ def test_generated_windows_files_format(client, fixtures):
     assert report["verification"]["ok"] and report["summary"]["fail"] == 0
     body = json.loads(get("win32LobApp.json"))
     assert body["fileName"] == "signed_setup.intunewin"
+
+
+def test_verdict_on_upload(client, fixtures):
+    s = upload(client, ("sample.msi", fixtures / "sample.msi")).json()["summary"]
+    assert s["verdict"] == "apto" and s["can_upload"] and s["blockers"] == []
+    s = upload(client, ("signed_setup.exe", fixtures / "signed_setup.exe")).json()["summary"]
+    assert s["can_upload"]
+    job = upload(client, ("plain.exe", fixtures / "plain.exe")).json()
+    s = job["summary"]
+    assert s["verdict"] == "no_apto" and not s["can_upload"]
+    assert any("Editor" in b["name"] for b in s["blockers"])
+    fixed = job["config"] | {"publisher": "Fabrikam", "version": "1.0"}
+    s = client.post(f"/api/jobs/{job['id']}/checks", json=fixed).json()["summary"]
+    assert s["can_upload"] and s["verdict"] == "apto_con_avisos" and s["warnings"]
+
+
+def test_wrapper_never_overwrites_uploaded_files(client, fixtures):
+    """El staging usa enlaces duros: escribir el wrapper no debe modificar el Install.ps1 original."""
+    job = upload(client, ("signed_setup.exe", fixtures / "signed_setup.exe"),
+                 ("Install.ps1", b"# ORIGINAL DEL USUARIO")).json()
+    assert client.post(f"/api/jobs/{job['id']}/build", json=job["config"]).status_code == 200
+    from app.jobs import Job
+    assert (Job(job["id"]).source / "Install.ps1").read_bytes() == b"# ORIGINAL DEL USUARIO"

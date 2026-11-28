@@ -20,6 +20,14 @@ DATA_DIR = Path(os.environ.get("INTUNE_PACKAGER_DATA", Path(__file__).resolve().
 JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
+def _link_or_copy(src, dst):
+    """Enlace duro (instantáneo, sin duplicar GB en disco) o copia si no es posible."""
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 class JobError(Exception):
     def __init__(self, message: str, status: int = 400, payload: dict | None = None):
         super().__init__(message)
@@ -165,9 +173,14 @@ class Job:
             raise JobError(f"No existe '{rel}'")
         analysis = analyze_file(path)
         config = gen.suggest_config(analysis, rel)
-        m.update({"setup_file": rel, "analysis": analysis, "config": config.model_dump(), "status": "analyzed"})
+        # Diagnóstico inmediato con la configuración sugerida: ¿se puede subir a Intune tal cual?
+        items = chk.run_checks(config, analysis, self.source)
+        summary = chk.summarize(items)
+        m.update({"setup_file": rel, "analysis": analysis, "config": config.model_dump(), "status": "analyzed",
+                  "checks": items, "summary": summary})
         self.save(m)
-        return {"analysis": analysis, "config": m["config"], "files": self.files()}
+        return {"analysis": analysis, "config": m["config"], "files": self.files(),
+                "checks": items, "summary": summary}
 
     def _analysis(self) -> dict:
         m = self.meta()
@@ -213,10 +226,13 @@ class Job:
         if self.output.exists():
             shutil.rmtree(self.output)
         staged = self.output / "source"
-        shutil.copytree(self.source, staged)
+        shutil.copytree(self.source, staged, copy_function=_link_or_copy)
         if cfg.use_wrapper:
-            (staged / "Install.ps1").write_text(gen.install_script(cfg, a), encoding="utf-8-sig")
-            (staged / "Uninstall.ps1").write_text(gen.uninstall_script(cfg, a), encoding="utf-8-sig")
+            for name, text in (("Install.ps1", gen.install_script(cfg, a)),
+                               ("Uninstall.ps1", gen.uninstall_script(cfg, a))):
+                target = staged / name
+                target.unlink(missing_ok=True)  # rompe el enlace duro: nunca tocar el original
+                target.write_text(text, encoding="utf-8-sig")
 
         items = chk.run_checks(cfg, a, staged)
         summary = chk.summarize(items)

@@ -241,3 +241,27 @@ def test_hostile_names_are_escaped_in_ui(page, tmp_path):
     page.wait_for_timeout(300)
     assert not dialogs
     assert page.locator("img[src=x]").count() == 0
+
+
+def test_verdict_and_portal_values(page, fixtures):
+    page.set_input_files("#fileInput", str(fixtures / "plain.exe"))
+    page.wait_for_selector("#verdict2 .v-title")
+    assert page.get_attribute("#verdict2 .v-title", "data-verdict") == "no_apto"
+    assert "Editor" in page.inner_text("#verdict2")
+    page.click("#btnHistory")  # cerrar/abrir no debe romper nada
+    page.click("#btnCloseDrawer")
+    page.goto(page.url)
+    page.set_input_files("#fileInput", str(fixtures / "sample.msi"))
+    page.wait_for_selector("#verdict2 .v-title")
+    assert page.get_attribute("#verdict2 .v-title", "data-verdict") == "apto"
+    assert "Se puede subir a Intune" in page.inner_text("#verdict2")
+    page.click('[data-panel="2"] [data-goto="3"]')
+    page.click('[data-panel="3"] [data-goto="4"]')
+    page.wait_for_selector("#verdict4 .v-title")
+    page.click("#btnToBuild")
+    page.wait_for_selector("#buildDone:not(.hidden)", timeout=30000)
+    portal = page.inner_text("#portalValues")
+    for expected in ("sample.intunewin", "Contoso Demo App", "Contoso Ltd",
+                     'msiexec.exe /i "sample.msi" /qn /norestart', "{11111111-2222-3333-4444-555555555555}",
+                     "Sistema", "Comportamiento de reinicio del dispositivo"):
+        assert expected in portal, expected

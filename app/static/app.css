@@ -329,6 +329,30 @@ textarea { resize: vertical; }
 .toast.ok { border-left-color: var(--pass); }
 .empty { text-align: center; color: var(--muted); padding: 40px 10px; }
 
+/* ---------------- veredicto ---------------- */
+.verdict:empty { display: none; }
+.verdict { display: flex; gap: 16px; align-items: flex-start; padding: 18px 22px; border-radius: var(--radius); margin-bottom: 18px; border: 1px solid; animation: rise .35s ease both; }
+.verdict.ok { border-color: rgba(34, 197, 94, .4); background: linear-gradient(135deg, rgba(34, 197, 94, .13), rgba(34, 197, 94, .03)); }
+.verdict.warn { border-color: rgba(245, 158, 11, .4); background: linear-gradient(135deg, rgba(245, 158, 11, .12), rgba(245, 158, 11, .03)); }
+.verdict.bad { border-color: rgba(239, 68, 68, .45); background: linear-gradient(135deg, rgba(239, 68, 68, .13), rgba(239, 68, 68, .03)); }
+.verdict .v-icon { width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 20px; flex: none; }
+.verdict.ok .v-icon { background: var(--pass); } .verdict.warn .v-icon { background: var(--warn); } .verdict.bad .v-icon { background: var(--fail); }
+.verdict .v-title { font-size: 17px; font-weight: 800; letter-spacing: -.01em; }
+.verdict .v-sub { color: var(--muted); font-size: 13px; }
+.verdict ul { margin: 8px 0 0; padding-left: 18px; font-size: 13px; }
+.verdict li { margin: 2px 0; }
+.verdict li span { color: var(--muted); }
+.verdict .v-main { flex: 1; min-width: 0; }
+.verdict .v-time { font-size: 12px; color: var(--muted); white-space: nowrap; font-family: "JetBrains Mono", monospace; }
+
+/* ---------------- valores del portal ---------------- */
+.portal { display: grid; grid-template-columns: 220px 1fr auto; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.portal > div { padding: 9px 12px; border-top: 1px solid var(--border); font-size: 13px; min-width: 0; }
+.portal > div:nth-child(-n+3) { border-top: 0; }
+.portal .pk { color: var(--muted); font-weight: 600; background: var(--surface-2); }
+.portal .pv { font-family: "JetBrains Mono", monospace; font-size: 12.5px; word-break: break-all; }
+.portal .pc { padding: 4px 8px; display: flex; align-items: center; }
+
 /* ---------------- responsive ---------------- */
 @media (max-width: 980px) {
   .grid-2, .grid-config, .grid-tests, .features { grid-template-columns: 1fr; }
@@ -341,5 +365,7 @@ textarea { resize: vertical; }
   .topbar, .container, .stepper { padding-left: 16px; padding-right: 16px; }
   .kv { grid-template-columns: 1fr; } .kv dd { border-top: 0; padding-top: 0; }
   .out-files { grid-template-columns: 1fr; }
+  .portal { grid-template-columns: 1fr auto; }
+  .portal .pk { grid-column: 1 / -1; }
   .actions { flex-direction: column-reverse; } .actions .btn { width: 100%; }
 }

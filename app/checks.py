@@ -264,6 +264,10 @@ def summarize(items: list[dict]) -> dict:
     s = {k: sum(1 for i in items if i["status"] == k) for k in ("pass", "warn", "fail", "info")}
     s["blocking"] = s["fail"] > 0
     s["score"] = round(100 * s["pass"] / max(1, s["pass"] + s["warn"] + s["fail"]))
+    s["verdict"] = "no_apto" if s["fail"] else ("apto_con_avisos" if s["warn"] else "apto")
+    s["can_upload"] = not s["fail"]
+    s["blockers"] = [{"name": i["name"], "detail": i["detail"]} for i in items if i["status"] == "fail"]
+    s["warnings"] = [{"name": i["name"], "detail": i["detail"]} for i in items if i["status"] == "warn"]
     return s
 
 
