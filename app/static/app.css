@@ -356,6 +356,20 @@ textarea { resize: vertical; }
 .verdict .v-main { flex: 1; min-width: 0; }
 .verdict .v-time { font-size: 12px; color: var(--muted); white-space: nowrap; font-family: "JetBrains Mono", monospace; }
 
+/* ---------------- bundle WiX Burn ---------------- */
+.burn-card { border-color: rgba(56, 189, 248, .35); }
+.burn-card.warn { border-color: rgba(245, 158, 11, .45); }
+.burn-card p { margin: 4px 0 14px; color: var(--muted); font-size: 13px; }
+.burn-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.burn-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2); }
+.burn-row.pick { cursor: pointer; }
+.burn-row.selected { border-color: var(--accent); background: rgba(56, 189, 248, .08); }
+.burn-row.off { opacity: .55; }
+.burn-row input { accent-color: var(--accent); }
+.burn-row .bname { flex: 1; min-width: 0; font-family: "JetBrains Mono", monospace; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.burn-row .btag { font-size: 11px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--border-strong); color: var(--muted); white-space: nowrap; }
+.burn-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
 /* ---------------- valores del portal ---------------- */
 .portal { display: grid; grid-template-columns: 220px 1fr auto; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
 .portal > div { padding: 9px 12px; border-top: 1px solid var(--border); font-size: 13px; min-width: 0; }

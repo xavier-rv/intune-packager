@@ -12,7 +12,7 @@ PAIRS = {")": "(", "}": "{", "]": "["}
 def lex_errors(src: str) -> list[str]:
     errors: list[str] = []
     stack: list[tuple[str, int]] = []
-    i, n, line = 0, len(src), 1
+    n, line = len(src), 1
 
     def push(ch):
         stack.append((ch, line))

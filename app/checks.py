@@ -165,6 +165,28 @@ def run_checks(cfg: AppConfig, analysis: dict, source: Path) -> list[dict]:
             and "norestart" not in cfg.install_command.lower() and cfg.restart_behavior == "suppress":
         c.add("cmd.norestart", "Comandos", "Reinicio suprimido", "warn",
               "Añade /norestart para que el MSI no reinicie el equipo")
+    burn = analysis.get("burn") or {}
+    if burn.get("packages"):
+        main = next((p for p in burn["packages"] if p["id"] == burn.get("main_package")), None)
+        inner = f"«{main['id']}» ({main['type'].upper()})" if main else "su instalador interno"
+        if burn.get("managed_ba"):
+            c.add("burn.ba", "Comandos", "El asistente del instalador respeta el modo silencioso", "warn",
+                  "Es un bundle WiX Burn con asistente .NET propio: puede ignorar /quiet y quedarse esperando "
+                  f"(p. ej. a aceptar la licencia). Recomendado: «Extraer instalador interno» y desplegar {inner}")
+        else:
+            c.add("burn.info", "Comandos", "Bundle WiX Burn", "info",
+                  f"{len(burn['packages'])} paquetes en la cadena; principal: {inner}")
+    elif burn.get("error"):
+        c.add("burn.error", "Fichero", "Lectura del bundle WiX Burn", "info", burn["error"])
+    ext = analysis.get("extracted_from")
+    if ext:
+        prereq = ", ".join(s["id"] for s in ext.get("skipped", [])) or "ninguno"
+        c.add("burn.extracted", "Paquete", "Instalador interno extraído del bundle", "info",
+              f"De {ext['bundle']} se despliega «{ext['package']}» directamente. "
+              f"No incluidos (comprueba que los equipos ya los tienen o añádelos como dependencias en Intune): {prereq}")
+        if ext.get("unresolved_properties"):
+            c.add("burn.props", "Comandos", "Propiedades del bundle no aplicadas", "warn",
+                  "Dependían de valores que solo conoce el asistente: " + ", ".join(ext["unresolved_properties"]))
     if kind == "msix":
         c.add("cmd.msix", "Comandos", "Alternativa nativa para MSIX", "info",
               "Intune admite MSIX como 'Aplicación de línea de negocio' sin .intunewin; "

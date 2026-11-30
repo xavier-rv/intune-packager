@@ -17,6 +17,9 @@ from .intunewin import build_intunewin, verify_intunewin
 from .models import AppConfig
 
 DATA_DIR = Path(os.environ.get("INTUNE_PACKAGER_DATA", Path(__file__).resolve().parent.parent / "data"))
+# Propiedades que un bundle pasa a su MSI y que no tienen sentido al desplegar el MSI solo
+BUNDLE_ONLY_PROPS = {"ARPSYSTEMCOMPONENT", "BURNMSIINSTALL", "BURNMSIMODIFY", "BURNMSIREPAIR",
+                     "BURNMSIUNINSTALL", "WIXBUNDLEORIGINALSOURCE", "MSIDISABLERMRESTART"}
 JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
@@ -289,6 +292,64 @@ class Job:
                 "intunewin_size": pkg.stat().st_size, "bundle": bundle.name, "bundle_size": bundle.stat().st_size,
                 "outputs": sorted(p.name for p in self.output.iterdir() if p.is_file()),
                 "build_seconds": round(elapsed, 2)}
+
+    def extract_burn(self, package_id: str | None = None) -> dict:
+        """Sustituye un bundle WiX Burn por su instalador interno (MSI/EXE) y re-analiza."""
+        from .analyzers.burn import BurnError, extract_package
+        m = self.meta()
+        a = m.get("analysis") or {}
+        burn = a.get("burn") or {}
+        if not burn.get("packages"):
+            raise JobError("El instalador seleccionado no es un bundle WiX Burn legible")
+        bundle_rel = m["setup_file"]
+        bundle_path = self.source / bundle_rel
+        pkg_id = package_id or burn.get("main_package")
+        pkg = next((p for p in burn["packages"] if p["id"] == pkg_id), None)
+        if pkg is None:
+            raise JobError(f"El bundle no contiene el paquete '{pkg_id}'")
+        if pkg["type"] not in ("msi", "exe"):
+            raise JobError(f"El paquete '{pkg_id}' es de tipo {pkg['type']}: no se puede desplegar por separado")
+        try:
+            files = extract_package(bundle_path, burn, pkg_id, bundle_path.parent)
+        except BurnError as exc:
+            raise JobError(str(exc)) from exc
+        bundle_path.unlink()
+        setup_rel = files[0].relative_to(self.source).as_posix()
+        self.analyze(setup_rel)
+
+        m = self.meta()
+        analysis = m["analysis"]
+        cfg = AppConfig(**m["config"])
+        props, excluded = [], []
+        for p in pkg.get("msi_properties", []):
+            if p["name"].upper() in BUNDLE_ONLY_PROPS:
+                excluded.append(p["name"])
+            else:
+                props.append(p)
+        if pkg["type"] == "msi" and props:
+            extra = " ".join(f'{p["name"]}="{p["value"].rstrip(chr(92))}"' for p in props)
+            cfg.install_args = f"{cfg.install_args} {extra}".strip()
+        if pkg["type"] == "exe" and pkg.get("install_args"):
+            cfg.install_args = pkg["install_args"]
+            cfg.uninstall_args = pkg.get("uninstall_args") or cfg.uninstall_args
+        if not cfg.publisher and burn.get("publisher"):
+            cfg.publisher = burn["publisher"]
+        if burn.get("name") and (not cfg.display_name or cfg.display_name == Path(setup_rel).stem):
+            cfg.display_name = burn["name"]
+        cfg.install_command, cfg.uninstall_command = gen.default_commands(cfg, analysis)
+        analysis["extracted_from"] = {
+            "bundle": bundle_rel, "bundle_name": burn.get("name"), "bundle_version": burn.get("version"),
+            "package": pkg_id, "properties": props, "excluded_properties": excluded,
+            "unresolved_properties": pkg.get("unresolved_properties", []),
+            "skipped": [{"id": p["id"], "type": p["type"], "permanent": p["permanent"],
+                         "file": p.get("setup_file", "")} for p in burn["packages"] if p["id"] != pkg_id],
+        }
+        items = chk.run_checks(cfg, analysis, self.source)
+        summary = chk.summarize(items)
+        m.update({"analysis": analysis, "config": cfg.model_dump(), "checks": items, "summary": summary})
+        self.save(m)
+        return {"analysis": analysis, "config": m["config"], "files": self.files(),
+                "checks": items, "summary": summary}
 
     def output_file(self, name: str) -> Path:
         m = self.meta()

@@ -1,6 +1,5 @@
 """Pruebas de extremo a extremo de la interfaz con un navegador real (Playwright).
 Se omiten si Playwright/Chromium no están instalados."""
-import io
 import socket
 import threading
 import time
@@ -307,3 +306,29 @@ def test_desktop_mode_uses_native_dialogs(browser, server, fixtures):
 
 def test_browser_mode_has_no_desktop_buttons(page, fixtures):
     assert "desktop" not in (page.get_attribute("body", "class") or "")
+
+
+def test_burn_bundle_extraction_flow(page, fixtures):
+    page.set_input_files("#fileInput", str(fixtures / "burn_bundle.exe"))
+    page.wait_for_selector("#burnCard .burn-card")
+    card = page.inner_text("#burnCard")
+    assert "asistente propio" in card and "ContosoInstaller" in card
+    assert page.locator('#burnCard .burn-row.off[data-pkg="OnlineExtra"]').count() == 1   # no extraíble
+    verdict = page.inner_text("#verdict2")
+    assert "asistente" in verdict.lower()                         # el aviso clave siempre visible
+    assert "Contoso Suite 5" == page.inner_text("#aName")          # datos tomados del manifiesto
+    assert "Contoso Software GmbH" in page.inner_text("#aPublisher")
+    page.click("#btnExtractBurn")
+    page.wait_for_selector("#burnCard :text('Instalador interno extraído')")
+    assert page.inner_text("#aType").startswith("WINDOWS INSTALLER") or "MSI" in page.inner_text("#aType")
+    paths = page.eval_on_selector_all(".file-row", "els => els.map(e => e.dataset.path)")
+    assert sorted(paths) == ["ContosoInstaller.msi", "cab1.cab"]
+    assert "MbaPrereq" in page.inner_text("#burnCard")
+    page.click('[data-panel="2"] [data-goto="3"]')
+    page.click('[data-tab="program"]')
+    assert 'INSTALLFOLDER="C:\\Program Files\\Contoso\\Suite 5"' in page.input_value('[name="install_command"]')
+    page.click('[data-panel="3"] [data-goto="4"]')
+    page.wait_for_selector(".check-item")
+    page.click("#btnToBuild")
+    page.wait_for_selector("#buildDone:not(.hidden)", timeout=30000)
+    assert page.locator("#verifyList .st.fail").count() == 0

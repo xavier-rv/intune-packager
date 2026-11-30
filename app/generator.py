@@ -212,6 +212,10 @@ def install_script(cfg: AppConfig, analysis: dict) -> str:
         body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/i \"{{0}}\" {{1}} /l*v \"{{2}}\"' -f $Setup, {args}, $MsiLog)")
     elif kind == "msp":
         body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/p \"{{0}}\" {{1}}' -f $Setup, {args})")
+    elif kind == "exe" and (analysis.get("framework") or {}).get("id") == "wix_burn":
+        # Bundle WiX Burn: su registro detallado se guarda junto al nuestro (diagnóstico de cuelgues)
+        body.append("    $BurnLog = Join-Path $LogDir ('{0}_bundle.log' -f $SafeName)")
+        body.append(f"    $ExitCode = Invoke-Process $Setup ('{{0}} /log \"{{1}}\"' -f {args}, $BurnLog)")
     elif kind == "exe":
         body.append(f"    $ExitCode = Invoke-Process $Setup {args}")
     elif kind == "msix":

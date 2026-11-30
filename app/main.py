@@ -88,6 +88,11 @@ def analyze(job_id: str, body: dict = Body(default={})):
     return Job(job_id).analyze(body.get("setup_file"))
 
 
+@app.post("/api/jobs/{job_id}/extract-burn")
+def extract_burn(job_id: str, body: dict = Body(default={})):
+    return Job(job_id).extract_burn(body.get("package_id"))
+
+
 @app.post("/api/jobs/{job_id}/commands")
 def commands(job_id: str, cfg: AppConfig):
     return Job(job_id).commands(cfg)

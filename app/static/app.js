@@ -220,8 +220,67 @@
     }
     if (a.type === "msix") rows.push(["Identidad", a.identity_name], ["Publisher", a.publisher_dn]);
     if (a.parse_error) rows.push(["Error", a.parse_error]);
+    if (a.extracted_from) rows.push(["Extraído de", `${a.extracted_from.bundle} (${a.extracted_from.bundle_name || "bundle WiX Burn"})`]);
     $("#aDetails").innerHTML = rows.filter((r) => r[1]).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
     renderFiles();
+    renderBurn();
+  }
+
+  /* ------------------------------------------------------------ bundles WiX Burn */
+  const PKG_TYPES = { msi: "MSI", exe: "EXE", msp: "MSP", msu: "MSU", bundle: "Bundle" };
+  function renderBurn() {
+    const a = state.analysis, el = $("#burnCard");
+    const ext = a.extracted_from;
+    if (ext) {
+      const skipped = (ext.skipped || []).map((p) => `<li><b>${esc(p.id)}</b> <span>(${esc(PKG_TYPES[p.type] || p.type)}${p.permanent ? ", requisito previo" : ""})</span></li>`).join("");
+      el.innerHTML = `<div class="card burn-card">
+        <h3>Instalador interno extraído</h3>
+        <p>Se ha sustituido <b>${esc(ext.bundle)}</b> por su paquete <b>${esc(ext.package)}</b>, que se instalará directamente en modo silencioso, sin el asistente del fabricante.
+        ${ext.properties?.length ? `Propiedades aplicadas: ${ext.properties.map((p) => `<code>${esc(p.name)}=${esc(p.value)}</code>`).join(" ")}.` : ""}
+        ${ext.excluded_properties?.length ? `Omitidas (solo tienen sentido dentro del bundle): <code>${ext.excluded_properties.map(esc).join(", ")}</code>.` : ""}</p>
+        ${skipped ? `<div class="hint warn">No se incluyen estos paquetes del bundle. Si son requisitos previos (p. ej. .NET o WebView2), comprueba que los equipos ya los tienen (Windows 11 los trae) o añádelos como dependencias en Intune:<ul>${skipped}</ul></div>` : ""}
+      </div>`;
+      return;
+    }
+    const b = a.burn;
+    if (!b || !b.packages || !b.packages.length) { el.innerHTML = ""; return; }
+    state.burnPick = state.burnPick && b.packages.some((p) => p.id === state.burnPick) ? state.burnPick : b.main_package;
+    const rows = b.packages.map((p) => {
+      const usable = p.embedded && (p.type === "msi" || p.type === "exe");
+      const tags = [PKG_TYPES[p.type] || p.type, p.version && "v" + p.version, human(p.size),
+                    p.permanent && "requisito previo", !p.embedded && "no va dentro del .exe", p.id === b.main_package && "principal"].filter(Boolean);
+      return `<label class="burn-row ${usable ? "pick" : "off"} ${p.id === state.burnPick ? "selected" : ""}" data-pkg="${esc(p.id)}">
+        <input type="radio" name="burnPick" ${usable ? "" : "disabled"} ${p.id === state.burnPick ? "checked" : ""}>
+        <span class="bname" title="${esc(p.setup_file)}">${esc(p.id)}</span>
+        ${tags.map((t) => `<span class="btag">${esc(t)}</span>`).join("")}</label>`;
+    }).join("");
+    el.innerHTML = `<div class="card burn-card ${b.managed_ba ? "warn" : ""}">
+      <div class="card-head"><h3>Instalador WiX Burn · ${esc(b.name || "bundle")} ${esc(b.version || "")}</h3></div>
+      <p>${b.managed_ba
+        ? "Este instalador usa un <b>asistente propio (.NET)</b> que puede ignorar el modo silencioso y quedarse esperando en Intune. Es más fiable desplegar directamente su instalador interno."
+        : "Este instalador es un contenedor con varios paquetes. Puedes desplegarlo tal cual o usar directamente uno de sus paquetes."}</p>
+      <div class="burn-list">${rows}</div>
+      <div class="burn-actions">
+        <button class="btn ${b.managed_ba ? "primary" : ""}" id="btnExtractBurn">
+          <svg class="i" viewBox="0 0 24 24"><path d="M21 16V8l-9-5-9 5v8l9 5z"/><path d="M12 12v6M9 15l3 3 3-3"/></svg>
+          Extraer y usar el instalador interno</button>
+        <span class="muted small">El .exe original se sustituye por el paquete elegido dentro del paquete de Intune.</span>
+      </div></div>`;
+    $$("#burnCard .burn-row.pick").forEach((row) => (row.onclick = () => { state.burnPick = row.dataset.pkg; renderBurn(); }));
+    $("#btnExtractBurn").onclick = extractBurn;
+  }
+  async function extractBurn() {
+    const btn = $("#btnExtractBurn");
+    btn.disabled = true; btn.lastChild.textContent = " Extrayendo…";
+    try {
+      const d = await api(`/api/jobs/${state.job}/extract-burn`, { body: { package_id: state.burnPick } });
+      state.elapsed = null;
+      applyAnalysis(d);
+      toast("Instalador interno extraído: revisa el nuevo veredicto", "ok");
+    } catch (err) {
+      toast(err.message, "error");
+      btn.disabled = false; btn.lastChild.textContent = " Extraer y usar el instalador interno";
+    }
   }
 
   function renderIcon() {
@@ -419,12 +478,14 @@
     if (!s || !s.verdict) { el.innerHTML = ""; return; }
     const [cls, icon, title, sub] = VERDICTS[s.verdict];
     const list = (s.verdict === "no_apto" ? s.blockers : s.warnings || []).slice(0, 6);
+    const extraWarn = s.verdict === "no_apto" ? (s.warnings || []).slice(0, 4) : [];
     const extra = initial && s.verdict === "no_apto" ? " (con la configuración sugerida)" : "";
     el.className = "verdict " + cls;
     el.innerHTML = `<div class="v-icon">${icon}</div>
       <div class="v-main"><div class="v-title" data-verdict="${s.verdict}">${title}${extra}</div>
         <div class="v-sub">${sub} ${plural(s.pass, "comprobación correcta", "comprobaciones correctas")} · ${plural(s.warn, "aviso", "avisos")} · ${plural(s.fail, "error", "errores")}.</div>
         ${list.length ? `<ul>${list.map((b) => `<li><b>${esc(b.name)}</b> <span>— ${esc(b.detail)}</span></li>`).join("")}</ul>` : ""}
+        ${extraWarn.length ? `<div class="v-sub" style="margin-top:8px">Además, revisa estos avisos:</div><ul>${extraWarn.map((b) => `<li><b>${esc(b.name)}</b> <span>— ${esc(b.detail)}</span></li>`).join("")}</ul>` : ""}
       </div>
       ${initial && state.elapsed ? `<div class="v-time" title="Subida + análisis + comprobaciones">⏱ ${state.elapsed < 0.1 ? "< 0,1" : state.elapsed.toFixed(1).replace(".", ",")} s</div>` : ""}`;
   }

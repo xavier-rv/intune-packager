@@ -155,8 +155,16 @@ def analyze_pe(path: Path) -> dict:
         is_dll = bool(pe.FILE_HEADER.Characteristics & 0x2000)
         version = (vi.get("ProductVersion") or vi.get("FileVersion") or vi.get("_FixedFileVersion") or "")
         version = version.replace(",", ".").replace(" ", "")
-        return {
+        burn = None
+        if framework and framework["id"] == "wix_burn":
+            try:
+                from .burn import read_bundle
+                burn = read_bundle(path)
+            except Exception as exc:  # bundle no estándar: seguimos con el análisis normal
+                burn = {"error": f"{type(exc).__name__}: {exc}"}
+        info = {
             "type": "exe",
+            "burn": burn,
             "product_name": vi.get("ProductName") or vi.get("FileDescription") or "",
             "product_version": version,
             "file_version": vi.get("FileVersion", ""),
@@ -170,5 +178,11 @@ def analyze_pe(path: Path) -> dict:
             "execution_level": _manifest_level(pe),
             "subsystem": "gui" if pe.OPTIONAL_HEADER.Subsystem == 2 else "console",
         }
+        if burn and not burn.get("error"):
+            # El manifiesto del bundle es la fuente más fiable de nombre, versión y editor
+            info["product_name"] = burn.get("name") or info["product_name"]
+            info["product_version"] = burn.get("version") or info["product_version"]
+            info["manufacturer"] = burn.get("publisher") or info["manufacturer"]
+        return info
     finally:
         pe.close()
