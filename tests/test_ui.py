@@ -265,3 +265,45 @@ def test_verdict_and_portal_values(page, fixtures):
                      'msiexec.exe /i "sample.msi" /qn /norestart', "{11111111-2222-3333-4444-555555555555}",
                      "Sistema", "Comportamiento de reinicio del dispositivo"):
         assert expected in portal, expected
+
+
+def test_desktop_mode_uses_native_dialogs(browser, server, fixtures):
+    """Simula la ventana de pywebview: las descargas deben ir al diálogo nativo."""
+    ctx = browser.new_context(viewport={"width": 1400, "height": 950})
+    ctx.add_init_script("""
+      window.__calls = [];
+      window.pywebview = { api: {
+        save_file: async (job, name) => { window.__calls.push(['save', job, name]); return {ok: true, path: 'C:\\\\Users\\\\x\\\\Downloads\\\\' + name}; },
+        open_folder: async (job) => { window.__calls.push(['open', job]); return {ok: true}; },
+      }};
+    """)
+    pg = ctx.new_page()
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    pg.goto(server)
+    assert "desktop" in pg.get_attribute("body", "class")
+    pg.set_input_files("#fileInput", str(fixtures / "sample.msi"))
+    pg.wait_for_selector('[data-panel="2"]:not(.hidden)')
+    assert not pg.is_visible("#btnOpenFolder")  # todavía no hay paquete
+    pg.click('[data-panel="2"] [data-goto="3"]')
+    pg.click('[data-panel="3"] [data-goto="4"]')
+    pg.wait_for_selector(".check-item")
+    pg.click("#btnToBuild")
+    pg.wait_for_selector("#buildDone:not(.hidden)", timeout=30000)
+    assert pg.is_visible("#btnOpenFolder")
+    pg.click("#dlIntunewin")
+    pg.wait_for_selector(".toast.ok:has-text('Guardado en')")
+    pg.click("#dlBundle")
+    pg.click(".out-file:has-text('README.md')")
+    pg.click("#btnOpenFolder")
+    pg.wait_for_function("window.__calls.length === 4")
+    calls = pg.evaluate("window.__calls")
+    job = calls[0][1]
+    assert calls == [["save", job, "sample.intunewin"], ["save", job, "bundle"],
+                     ["save", job, "README.md"], ["open", job]]
+    assert not errors, errors
+    ctx.close()
+
+
+def test_browser_mode_has_no_desktop_buttons(page, fixtures):
+    assert "desktop" not in (page.get_attribute("body", "class") or "")

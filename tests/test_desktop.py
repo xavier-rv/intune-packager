@@ -1,0 +1,151 @@
+"""Modo escritorio: API nativa (con una ventana simulada), arranque y funcionamiento sin Internet."""
+import re
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+
+import httpx
+import pytest
+
+from tests.conftest import upload
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class FakeWindow:
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+
+    def create_file_dialog(self, dialog, directory="", save_filename=""):
+        self.calls.append((dialog, directory, save_filename))
+        return self.answer
+
+
+@pytest.fixture
+def fake_webview(monkeypatch):
+    mod = types.SimpleNamespace(SAVE_DIALOG=30, FileDialog=types.SimpleNamespace(SAVE=30))
+    monkeypatch.setitem(sys.modules, "webview", mod)
+    return mod
+
+
+@pytest.fixture
+def built_job(client, fixtures):
+    job = upload(client, ("sample.msi", fixtures / "sample.msi")).json()
+    assert client.post(f"/api/jobs/{job['id']}/build", json=job["config"]).status_code == 200
+    return job["id"]
+
+
+def make_api(answer):
+    import importlib
+
+    import app.desktop
+    importlib.reload(app.desktop)
+    api = app.desktop.DesktopApi()
+    api._bind(FakeWindow(answer))
+    return api
+
+
+def test_save_file_with_native_dialog(fake_webview, built_job, tmp_path):
+    target = tmp_path / "guardado" / "paquete.intunewin"
+    target.parent.mkdir()
+    api = make_api(str(target))
+    r = api.save_file(built_job, "sample.intunewin")
+    assert r == {"ok": True, "path": str(target)}
+    assert target.stat().st_size > 0
+    assert api._window.calls[0][2] == "sample.intunewin"     # nombre sugerido en el diálogo
+
+
+def test_save_bundle_and_tuple_answer(fake_webview, built_job, tmp_path):
+    target = tmp_path / "todo.zip"
+    api = make_api((str(target),))                             # algunas versiones devuelven tupla
+    assert api.save_file(built_job, "bundle")["ok"]
+    assert target.read_bytes()[:2] == b"PK"
+
+
+def test_save_cancelled(fake_webview, built_job):
+    for answer in (None, (), ""):
+        assert make_api(answer).save_file(built_job, "sample.intunewin") == {"ok": False, "cancelled": True}
+
+
+def test_save_rejects_bad_input(fake_webview, built_job, tmp_path):
+    api = make_api(str(tmp_path / "x"))
+    assert not api.save_file("../../etc", "bundle")["ok"]
+    assert not api.save_file(built_job, "../../job.json")["ok"]
+    assert not api.save_file(built_job, "no-existe.txt")["ok"]
+    assert api._window.calls == []                             # ni siquiera se abre el diálogo
+
+
+def test_save_reports_write_errors(fake_webview, built_job, tmp_path):
+    api = make_api(str(tmp_path / "no" / "existe" / "x.zip"))
+    r = api.save_file(built_job, "bundle")
+    assert r["ok"] is False and "No se pudo guardar" in r["error"]
+
+
+def test_open_folder(monkeypatch, built_job):
+    api = make_api(None)
+    import app.desktop
+    opened = []
+    monkeypatch.setattr(app.desktop, "open_path", opened.append)
+    assert api.open_folder(built_job)["ok"]
+    assert opened[0].name == "output"
+    assert not api.open_folder("zzzzzzzzzzzz")["ok"]
+
+
+def test_api_exposes_no_private_members():
+    """pywebview expone a JavaScript todo atributo público: la ventana debe quedar oculta."""
+    api = make_api(None)
+    public = {n for n in dir(api) if not n.startswith("_")}
+    assert public == {"save_file", "open_folder", "open_data_folder", "info"}
+
+
+def test_interface_has_no_external_requests():
+    """La app debe funcionar sin Internet (VPN/proxy): ningún recurso externo."""
+    pattern = re.compile(r"""(?:src|href)\s*=\s*["']https?://|url\(\s*["']?https?://|@import\s+["']?https?://|fetch\(\s*["']https?://""", re.I)
+    for f in ("index.html", "app.css", "app.js"):
+        text = (ROOT / "app" / "static" / f).read_text(encoding="utf-8")
+        assert not pattern.search(text), f"{f} carga recursos externos: {pattern.search(text).group(0)}"
+    for font in ("Inter-latin.woff2", "Inter-latin-ext.woff2", "JetBrainsMono-latin.woff2"):
+        assert (ROOT / "app" / "static" / "fonts" / font).read_bytes()[:4] == b"wOF2"
+
+
+def test_fonts_are_served(client):
+    r = client.get("/fonts/Inter-latin.woff2")
+    assert r.status_code == 200 and r.content[:4] == b"wOF2"
+
+
+def test_server_mode_starts(tmp_path):
+    env = {"INTUNE_PACKAGER_DATA": str(tmp_path / "data"), "LOCALAPPDATA": str(tmp_path / "home"),
+           "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    p = subprocess.Popen([sys.executable, str(ROOT / "run.py"), "--server", "--port", "8899"],
+                         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        for _ in range(100):
+            try:
+                r = httpx.get("http://127.0.0.1:8899/api/system", timeout=1)
+                break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        else:
+            pytest.fail("el servidor no arrancó: " + (p.stdout.read() if p.poll() is not None else ""))
+        assert r.json()["version"]
+        assert "Intune Packager" in httpx.get("http://127.0.0.1:8899/").text
+        log = (tmp_path / "home" / "IntunePackager" / "intune-packager.log").read_text()
+        assert "Servidor interno en http://127.0.0.1:8899" in log
+    finally:
+        p.terminate()
+        p.wait(10)
+
+
+def test_free_port_skips_busy_port():
+    import socket
+    sys.path.insert(0, str(ROOT))
+    import run
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        busy = s.getsockname()[1]
+        assert run.free_port("127.0.0.1", busy) != busy
+    assert run.free_port("127.0.0.1", 0) > 0

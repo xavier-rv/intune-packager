@@ -27,7 +27,7 @@ jobs:
       - name: Prueba de humo del .exe
         shell: pwsh
         run: |
-          $p = Start-Process dist\IntunePackager.exe -ArgumentList '--no-browser','--port','8799' -PassThru
+          $p = Start-Process dist\IntunePackager.exe -ArgumentList '--server','--port','8799' -PassThru
           try {
             $ok = $false
             for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
@@ -40,6 +40,24 @@ jobs:
             if ($res.summary.verdict -ne 'apto') { throw "Veredicto inesperado: $($res.summary.verdict)" }
             "Análisis OK: $($res.analysis.product_name) -> $($res.summary.verdict)"
           } finally { Stop-Process -Id $p.Id -Force }
+
+      - name: Prueba de humo del modo ventana
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process dist\IntunePackager.exe -PassThru
+          try {
+            Start-Sleep 20
+            if (Test-Path $log) { Get-Content $log }
+            if ($p.HasExited) { throw "El .exe se cerró solo (código $($p.ExitCode))" }
+            $text = Get-Content $log -Raw
+            if ($text -notmatch 'Servidor interno en') { throw 'El servidor interno no arrancó' }
+            if ($text -notmatch 'Abriendo ventana') { throw 'No se intentó abrir la ventana' }
+            if ($text -notmatch 'Interfaz cargada en la ventana') { throw 'La ventana no llegó a cargar la interfaz' }
+            if ($text -match 'Error fatal|No se pudo abrir la ventana') { throw 'Error al abrir la ventana' }
+            'Modo ventana OK'
+          } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
 
       - uses: actions/upload-artifact@v4
         with:

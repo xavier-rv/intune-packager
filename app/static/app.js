@@ -494,11 +494,11 @@
     $("#doneTitle").textContent = v.ok ? `${state.config.display_name} está listo para Intune` : "El paquete no ha superado la verificación";
     $("#doneSub").textContent = `${b.intunewin} · ${human(b.intunewin_size)} · generado en ${b.build_seconds}s · puntuación ${b.summary.score}/100`;
     const base = `/api/jobs/${state.job}/download/`;
-    $("#dlBundle").href = base + "bundle";
-    $("#dlIntunewin").href = base + encodeURIComponent(b.intunewin);
+    $("#dlBundle").href = base + "bundle"; $("#dlBundle").dataset.dl = "bundle";
+    $("#dlIntunewin").href = base + encodeURIComponent(b.intunewin); $("#dlIntunewin").dataset.dl = b.intunewin;
     $("#verifyList").innerHTML = v.steps.map((s) => `<li><span class="st ${s.ok ? "pass" : "fail"}">${s.ok ? "✓" : "✕"}</span>${esc(s.name)}<span class="vd" title="${esc(s.detail)}">${esc(s.detail)}</span></li>`).join("");
     const ico = (n) => n.endsWith(".ps1") ? "⚡" : n.endsWith(".json") ? "{}" : n.endsWith(".md") ? "📄" : n.endsWith(".intunewin") ? "📦" : n.endsWith(".cmd") ? "▶" : n.endsWith(".wsb") ? "🧪" : "•";
-    $("#outFiles").innerHTML = b.outputs.map((n) => `<a class="out-file" href="${base}${encodeURIComponent(n)}" download>${ico(n)} <span>${esc(n)}</span></a>`).join("");
+    $("#outFiles").innerHTML = b.outputs.map((n) => `<a class="out-file" href="${base}${encodeURIComponent(n)}" data-dl="${esc(n)}" download>${ico(n)} <span>${esc(n)}</span></a>`).join("");
     const tenant = state.config.tenant_id || "contoso.onmicrosoft.com";
     $("#uploadCmd").textContent = `.\\Upload-ToIntune.ps1 -TenantId ${tenant}`;
     $("#sandboxBox").innerHTML = state.system.sandbox
@@ -583,6 +583,33 @@
       if (tested && j.checks) renderChecks();
     } catch (err) { toast(err.message, "error"); }
   }
+
+  /* ------------------------------------------------------------ modo escritorio */
+  const nativeApi = () => window.pywebview && window.pywebview.api;
+  function enableDesktop() {
+    if (!nativeApi() || state.desktop) return;
+    state.desktop = true;
+    document.body.classList.add("desktop");
+  }
+  window.addEventListener("pywebviewready", enableDesktop);
+  enableDesktop();
+
+  // En la ventana nativa las descargas usan el diálogo «Guardar como» de Windows
+  document.addEventListener("click", async (e) => {
+    const a = e.target.closest("a[data-dl]");
+    if (!a || !nativeApi() || !state.job) return;
+    e.preventDefault();
+    try {
+      const r = await nativeApi().save_file(state.job, a.dataset.dl);
+      if (r.ok) toast(`Guardado en ${r.path}`, "ok");
+      else if (!r.cancelled) toast(r.error || "No se pudo guardar", "error");
+    } catch (err) { toast(String(err), "error"); }
+  });
+  $("#btnOpenFolder").onclick = async () => {
+    if (!nativeApi() || !state.job) return;
+    const r = await nativeApi().open_folder(state.job);
+    if (!r.ok) toast(r.error || "No se pudo abrir la carpeta", "error");
+  };
 
   goto(1, { force: true });
 })();

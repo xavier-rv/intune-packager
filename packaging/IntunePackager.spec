@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # Compilar:  pyinstaller packaging/IntunePackager.spec --noconfirm
 from pathlib import Path
+import sys
 from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).parent
@@ -9,7 +10,8 @@ a = Analysis(
     [str(ROOT / "run.py")],
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "app" / "static"), "app/static")],
-    hiddenimports=collect_submodules("uvicorn") + collect_submodules("app") + ["multipart", "python_multipart"],
+    hiddenimports=collect_submodules("uvicorn") + collect_submodules("app") + ["multipart", "python_multipart"]
+    + (["webview", "webview.platforms.edgechromium", "webview.platforms.winforms", "clr"] if sys.platform == "win32" else []),
     excludes=["tkinter", "pytest", "playwright", "PIL", "numpy"],
     noarchive=False,
 )
@@ -23,7 +25,7 @@ exe = EXE(
     name="IntunePackager",
     icon=str(ROOT / "packaging" / "icon.ico"),
     version=str(ROOT / "packaging" / "version_info.txt"),
-    console=True,          # la ventana muestra la URL y al cerrarla se sale de la app
+    console=False,         # aplicación de ventana: sin consola negra (registro en %LOCALAPPDATA%)
     upx=False,             # UPX dispara falsos positivos en antivirus
     runtime_tmpdir=None,
 )

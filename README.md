@@ -22,7 +22,12 @@ Aplicación web local que coge **cualquier instalador** y deja preparado todo lo
 ## Arranque
 
 ### Con el ejecutable (recomendado)
-Haz doble clic en **`IntunePackager.exe`**. No necesita Python ni instalación: abre el navegador con la aplicación y, al cerrar la ventana, se sale. Los datos se guardan en `%LOCALAPPDATA%\IntunePackager`.
+Haz doble clic en **`IntunePackager.exe`**: se abre como **aplicación de escritorio**, en su propia ventana (motor Microsoft Edge WebView2, incluido en Windows 10/11). No necesita Python, ni instalación, ni navegador, ni Internet: funciona igual con VPN o proxy.
+
+- Las descargas usan el diálogo «Guardar como» de Windows, y el botón «Abrir carpeta» muestra el paquete en el Explorador.
+- Los datos se guardan en `%LOCALAPPDATA%\IntunePackager\data`.
+- Si algo falla, el registro de diagnóstico está en `%LOCALAPPDATA%\IntunePackager\intune-packager.log`.
+- Opciones: `--browser` (abrir en el navegador) y `--server` (solo el servidor, para automatización).
 
 ### Cómo se genera `IntunePackager.exe`
 - **En cualquier Windows con Python 3.10 o superior:** doble clic en `build_exe.bat`. El resultado queda en `dist\IntunePackager.exe` y se puede copiar a cualquier otro equipo, que ya no necesitará Python.
