@@ -117,8 +117,9 @@ def test_fonts_are_served(client):
 
 
 def test_server_mode_starts(tmp_path):
-    env = {"INTUNE_PACKAGER_DATA": str(tmp_path / "data"), "LOCALAPPDATA": str(tmp_path / "home"),
-           "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    import os
+    # Heredar el entorno: en Windows, sin SYSTEMROOT los sockets fallan (WinError 10106)
+    env = {**os.environ, "INTUNE_PACKAGER_DATA": str(tmp_path / "data"), "LOCALAPPDATA": str(tmp_path / "home")}
     p = subprocess.Popen([sys.executable, str(ROOT / "run.py"), "--server", "--port", "8899"],
                          cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
