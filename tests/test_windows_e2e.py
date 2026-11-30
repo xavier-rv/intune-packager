@@ -68,7 +68,7 @@ def test_msi_with_detection_script_as_system(client, fixtures):
 
 def test_hung_installer_is_cut_by_wrapper(client, fixtures):
     """Simula ATLAS.ti: el wrapper debe cortar a 1 min, registrar los procesos y cerrar todo el árbol."""
-    jid = build(client, fixtures, "hang_setup.exe", install_args="", install_timeout=1,
+    jid = build(client, fixtures, "hang_setup.exe", install_args="/silent", install_timeout=1,
                 detection={"type": "script", "display_name_match": "Hang Test App*"})
     r, secs, code = run_test_package(client, jid, 4)
     assert r["status"] == "failed" and code == 1
@@ -82,7 +82,7 @@ def test_hung_installer_is_cut_by_wrapper(client, fixtures):
 
 
 def test_hung_installer_without_wrapper_is_cut_by_test(client, fixtures):
-    jid = build(client, fixtures, "hang_setup.exe", use_wrapper=False, install_args="",
+    jid = build(client, fixtures, "hang_setup.exe", use_wrapper=False, install_args="/silent",
                 install_command='"hang_setup.exe"', uninstall_command="cmd.exe /c exit 0",
                 detection={"type": "script", "display_name_match": "Hang Test App*"})
     r, secs, _ = run_test_package(client, jid, 1)
