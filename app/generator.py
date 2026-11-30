@@ -69,7 +69,7 @@ def suggest_config(analysis: dict, setup_rel: str) -> AppConfig:
     match = guess_display_match(name)
 
     if kind == "msi":
-        cfg.use_wrapper = False
+        cfg.use_wrapper = True   # wrapper siempre: límite de tiempo, log y diagnóstico de cuelgues
         cfg.install_args = "/qn /norestart"
         cfg.detection = DetectionRule(type="msi", product_code=analysis.get("product_code", ""),
                                       product_version=version,
@@ -146,6 +146,9 @@ if (-not (Test-Path $LogDir)) {{ $LogDir = $env:TEMP }}
 $LogFile    = Join-Path $LogDir ('{{0}}_{action}.log' -f $SafeName)
 $MarkerRoot = {marker_root}
 $MarkerKey  = Join-Path $MarkerRoot ('{marker}\{{0}}' -f $SafeName)
+$TimeoutMinutes  = {timeout}      # límite propio; Intune corta a los {max_runtime} min sin dejar diagnóstico
+$TimeoutExitCode = 1460           # ERROR_TIMEOUT: Intune lo muestra como "tiempo de espera agotado"
+$StartTime       = Get-Date
 
 function Write-Log([string]$Message) {{
     $line = '{{0:yyyy-MM-dd HH:mm:ss}}  {{1}}' -f (Get-Date), $Message
@@ -153,15 +156,61 @@ function Write-Log([string]$Message) {{
     try {{ Add-Content -Path $LogFile -Value $line -Encoding UTF8 }} catch {{ }}
 }}
 
-function Invoke-Process([string]$FilePath, [string]$Arguments) {{
-    Write-Log ("Ejecutando: `"{{0}}`" {{1}}" -f $FilePath, $Arguments)
-    $p = if ([string]::IsNullOrWhiteSpace($Arguments)) {{
-        Start-Process -FilePath $FilePath -Wait -PassThru -WindowStyle Hidden
-    }} else {{
-        Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+function Get-ProcessTree([int]$RootId) {{
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $seen = @{{}}
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($RootId)
+    while ($queue.Count -gt 0) {{
+        $id = [int]$queue.Dequeue()
+        if ($seen.ContainsKey($id)) {{ continue }}
+        $seen[$id] = $true
+        $all | Where-Object {{ $_.ProcessId -eq $id }}
+        $all | Where-Object {{ $_.ParentProcessId -eq $id -and $_.ProcessId -ne $id }} |
+            ForEach-Object {{ $queue.Enqueue([int]$_.ProcessId) }}
     }}
+}}
+
+function Stop-HungInstaller([int]$RootId, [int]$Minutes) {{
+    Write-Log ("TIEMPO AGOTADO: no terminó en {{0}} min. Lo más probable es que espere interacción " -f $Minutes +
+               "(una ventana que nadie ve: Intune lo ejecuta como SYSTEM) o que una descarga esté bloqueada.")
+    $tree = @(Get-ProcessTree $RootId)
+    foreach ($t in $tree) {{
+        Write-Log ("  Proceso vivo: {{0}} (PID {{1}}) {{2}}" -f $t.Name, $t.ProcessId, $t.CommandLine)
+    }}
+    $tempDirs = @($env:TEMP, (Join-Path $env:WINDIR 'Temp')) | Select-Object -Unique
+    Get-ChildItem -Path $tempDirs -Filter *.log -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.LastWriteTime -gt $StartTime }} |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 5 |
+        ForEach-Object {{
+            $copy = Join-Path $LogDir ('{{0}}_timeout_{{1}}' -f $SafeName, $_.Name)
+            try {{ Copy-Item -LiteralPath $_.FullName -Destination $copy -Force; Write-Log "  Log del instalador copiado: $copy" }} catch {{ }}
+        }}
+    [array]::Reverse($tree)
+    foreach ($t in $tree) {{ Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue }}
+    Write-Log 'Procesos del instalador cerrados.'
+}}
+
+function Invoke-Process([string]$FilePath, [string]$Arguments, [int]$Minutes = $TimeoutMinutes) {{
+    Write-Log ("Ejecutando (límite {{2}} min): `"{{0}}`" {{1}}" -f $FilePath, $Arguments, $Minutes)
+    $params = @{{ FilePath = $FilePath; PassThru = $true; WindowStyle = 'Hidden' }}
+    if (-not [string]::IsNullOrWhiteSpace($Arguments)) {{ $params.ArgumentList = $Arguments }}
+    $p = Start-Process @params
+    $null = $p.Handle   # sin esto ExitCode queda vacío al no usar -Wait
+    if (-not $p.WaitForExit($Minutes * 60000)) {{
+        Stop-HungInstaller $p.Id $Minutes
+        return $TimeoutExitCode
+    }}
+    $p.WaitForExit()
     Write-Log ("Código de salida: {{0}}" -f $p.ExitCode)
     return [int]$p.ExitCode
+}}
+
+function Invoke-PowerShell([string]$Command) {{
+    # Ejecuta PowerShell en un proceso aparte para que también tenga límite de tiempo
+    $full = '$ErrorActionPreference = ''Stop''; ' + $Command
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($full))
+    Invoke-Process (Join-Path $PSHOME 'powershell.exe') ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {{0}}' -f $enc)
 }}
 
 function Get-InstalledEntry([string]$Pattern) {{
@@ -181,6 +230,7 @@ def _header(cfg: AppConfig, title: str, action: str) -> str:
         title=title, name=ps_comment(name), version=ps_comment(cfg.version), safe=safe_name(name), action=action,
         q_name=ps_quote(name), q_version=ps_quote(cfg.version), q_safe=ps_quote(safe_name(name)),
         marker_root=marker_root, marker=MARKER_KEY,
+        timeout=int(cfg.install_timeout), max_runtime=int(cfg.max_runtime),
         uninstall_keys=",\n".join(f"        {ps_quote(k)}" for k in UNINSTALL_KEYS),
     )
 
@@ -221,16 +271,10 @@ def install_script(cfg: AppConfig, analysis: dict) -> str:
     elif kind == "msix":
         body += [
             "    Write-Log 'Aprovisionando paquete MSIX para todos los usuarios'",
-            "    Add-AppxProvisionedPackage -Online -PackagePath $Setup -SkipLicense | Out-Null",
-            "    $ExitCode = 0",
+            "    $ExitCode = Invoke-PowerShell (\"Add-AppxProvisionedPackage -Online -PackagePath '{0}' -SkipLicense | Out-Null\" -f $Setup.Replace(\"'\", \"''\"))",
         ]
     elif kind == "ps1":
-        body += [
-            "    Write-Log 'Ejecutando script PowerShell'",
-            "    $global:LASTEXITCODE = 0",
-            f"    & $Setup {cfg.install_args}".rstrip(),
-            "    $ExitCode = if ($LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }",
-        ]
+        body.append(f"    $ExitCode = Invoke-Process (Join-Path $PSHOME 'powershell.exe') ('-NoProfile -ExecutionPolicy Bypass -File \"{{0}}\" {{1}}' -f $Setup, {args})")
     elif kind == "cmd":
         body.append(f"    $ExitCode = Invoke-Process 'cmd.exe' ('/c \"\"{{0}}\" {{1}}\"' -f $Setup, {args})")
     elif kind == "vbs":
@@ -255,15 +299,17 @@ def uninstall_script(cfg: AppConfig, analysis: dict) -> str:
     body: list[str] = []
     if kind == "msi":
         code = ps_quote(cfg.detection.product_code or analysis.get("product_code", ""))
-        body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/x {{0}} /qn /norestart' -f {code})")
+        body.append("    $MsiLog = Join-Path $LogDir ('{0}_msi_uninstall.log' -f $SafeName)")
+        body.append(f"    $ExitCode = Invoke-Process 'msiexec.exe' ('/x {{0}} /qn /norestart /l*v \"{{1}}\"' -f {code}, $MsiLog)")
     elif kind == "msix":
         ident = ps_quote(analysis.get("identity_name") or cfg.detection.display_name_match)
         body += [
             f"    $Identity = {ident}",
-            "    Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq $Identity |",
-            "        ForEach-Object { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName | Out-Null }",
-            "    Get-AppxPackage -AllUsers -Name $Identity | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -AllUsers }",
-            "    $ExitCode = 0",
+            "    $Id = $Identity.Replace(\"'\", \"''\")",
+            "    $Cmd = \"Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq '$Id' | \" +",
+            "           \"ForEach-Object { Remove-AppxProvisionedPackage -Online -PackageName `$_.PackageName | Out-Null }; \" +",
+            "           \"Get-AppxPackage -AllUsers -Name '$Id' | ForEach-Object { Remove-AppxPackage -Package `$_.PackageFullName -AllUsers }\"",
+            "    $ExitCode = Invoke-PowerShell $Cmd",
         ]
     elif kind in ("exe", "msp", "unknown", "zip") or kind not in SCRIPT_TYPES:
         body += [
@@ -290,7 +336,7 @@ def uninstall_script(cfg: AppConfig, analysis: dict) -> str:
             "    $UScript = Get-ChildItem -Path $Here -File | Where-Object { $_.Name -match '(?i)^uninst' -and $_.Name -ne 'Uninstall.ps1' } | Select-Object -First 1",
             "    if ($UScript) {",
             "        switch ($UScript.Extension.ToLower()) {",
-            "            '.ps1' { $global:LASTEXITCODE = 0; & $UScript.FullName; $ExitCode = if ($LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } }",
+            "            '.ps1' { $ExitCode = Invoke-Process (Join-Path $PSHOME 'powershell.exe') ('-NoProfile -ExecutionPolicy Bypass -File \"{0}\"' -f $UScript.FullName) }",
             "            '.vbs' { $ExitCode = Invoke-Process 'cscript.exe' ('//nologo \"{0}\"' -f $UScript.FullName) }",
             "            '.reg' { $ExitCode = Invoke-Process 'reg.exe' ('import \"{0}\"' -f $UScript.FullName) }",
             "            default { $ExitCode = Invoke-Process 'cmd.exe' ('/c \"\"{0}\"\"' -f $UScript.FullName) }",
@@ -534,80 +580,36 @@ Write-Host ("Aplicación creada: {{0}} ({{1}})" -f $app.displayName, $app.id) -F
 """
 
 
+TEST_TEMPLATE = Path(__file__).resolve().parent / "test_package_template.ps1"
+
+
+def test_package_script(cfg: AppConfig, intunewin_name: str) -> str:
+    """Test-Package.ps1: prueba real de instalación/detección/desinstalación como SYSTEM y con límite."""
+    ok_types = {"success", "softReboot", "hardReboot"}
+    codes = sorted({r.code for r in cfg.return_codes if r.type in ok_types} | {0})
+    # Con wrapper, la prueba espera un poco más que el wrapper para comprobar que es él quien corta
+    timeout = cfg.install_timeout + 5 if cfg.use_wrapper else cfg.install_timeout
+    script = TEST_TEMPLATE.read_text(encoding="utf-8")
+    values = {
+        "__INTUNEWIN__": ps_quote(intunewin_name),
+        "__TIMEOUT__": str(int(timeout)),
+        "__APP__": ps_quote(cfg.display_name),
+        "__APP_COMMENT__": ps_comment(cfg.display_name),
+        "__INSTALL__": ps_quote(cfg.install_command),
+        "__UNINSTALL__": ps_quote(cfg.uninstall_command),
+        "__SUCCESS_CODES__": ", ".join(str(c) for c in codes),
+        "__DETECTION__": _detection_ps_block(cfg),
+    }
+    for k, v in values.items():
+        script = script.replace(k, v)
+    if cfg.install_context == "user":
+        script = script.replace("[string]$RunAs = 'System'", "[string]$RunAs = 'CurrentUser'")
+    return script
+
+
 def sandbox_files(cfg: AppConfig, intunewin_name: str) -> tuple[str, str]:
     """Devuelve (Test-InSandbox.wsb, Test-Package.ps1)."""
-    test_ps1 = f"""<#
-    Prueba de extremo a extremo del paquete .intunewin:
-    1. Descifra y extrae el .intunewin (igual que hace Intune)
-    2. Ejecuta el comando de instalación
-    3. Ejecuta la regla de detección
-    4. Ejecuta el comando de desinstalación y comprueba que deja de detectarse
-    Ejecutable en Windows Sandbox (Test-InSandbox.wsb) o en una VM de pruebas, como administrador.
-#>
-param([string]$PackagePath = (Join-Path $PSScriptRoot {ps_quote(intunewin_name)}),
-      [string]$WorkDir = (Join-Path $env:TEMP 'IntunePackagerTest'),
-      [switch]$SkipUninstall)
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$Report = [ordered]@{{ App = {ps_quote(cfg.display_name)}; Steps = @() }}
-function Step($Name, $Ok, $Detail = '') {{
-    $Report.Steps += [pscustomobject]@{{ Name = $Name; Ok = [bool]$Ok; Detail = "$Detail" }}
-    $color = if ($Ok) {{ 'Green' }} else {{ 'Red' }}
-    Write-Host ("[{{0}}] {{1}} {{2}}" -f ($(if ($Ok) {{ 'OK' }} else {{ 'FALLO' }})), $Name, $Detail) -ForegroundColor $color
-}}
-
-if (Test-Path $WorkDir) {{ Remove-Item $WorkDir -Recurse -Force }}
-$null = New-Item -ItemType Directory -Path $WorkDir
-$outer = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
-try {{
-    $xmlEntry = $outer.GetEntry('IntuneWinPackage/Metadata/Detection.xml')
-    $sr = New-Object System.IO.StreamReader($xmlEntry.Open()); [xml]$meta = $sr.ReadToEnd(); $sr.Close()
-    $encPath = Join-Path $WorkDir 'content.bin'
-    $entry = $outer.GetEntry('IntuneWinPackage/Contents/IntunePackage.intunewin')
-    $in = $entry.Open(); $out = [System.IO.File]::Create($encPath); $in.CopyTo($out); $out.Close(); $in.Close()
-}} finally {{ $outer.Dispose() }}
-$info = $meta.ApplicationInfo.EncryptionInfo
-$key = [Convert]::FromBase64String($info.EncryptionKey)
-$iv  = [Convert]::FromBase64String($info.InitializationVector)
-$macKey = [Convert]::FromBase64String($info.MacKey)
-$bytes = [System.IO.File]::ReadAllBytes($encPath)
-$hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$macKey)
-$calc = $hmac.ComputeHash($bytes, 32, $bytes.Length - 32)
-Step 'HMAC del contenido' ([Convert]::ToBase64String($calc) -eq $info.Mac)
-$aes = [System.Security.Cryptography.Aes]::Create(); $aes.Key = $key; $aes.IV = $iv
-$aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
-$plain = $aes.CreateDecryptor().TransformFinalBlock($bytes, 48, $bytes.Length - 48)
-$sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($plain)
-Step 'SHA-256 del contenido' ([Convert]::ToBase64String($sha) -eq $info.FileDigest)
-$zipPath = Join-Path $WorkDir 'content.zip'; [System.IO.File]::WriteAllBytes($zipPath, $plain)
-$Content = Join-Path $WorkDir 'content'
-[System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $Content)
-Step 'Extracción' (Test-Path (Join-Path $Content $meta.ApplicationInfo.SetupFile)) $meta.ApplicationInfo.SetupFile
-
-function Invoke-Cmd([string]$CommandLine) {{
-    Push-Location $Content
-    try {{
-        $p = Start-Process -FilePath 'cmd.exe' -ArgumentList ('/c "{{0}}"' -f $CommandLine) -Wait -PassThru -WindowStyle Hidden
-        return $p.ExitCode
-    }} finally {{ Pop-Location }}
-}}
-function Test-Detected {{
-{_detection_ps_block(cfg)}
-}}
-$ok = @(0, 1707, 3010, 1641)
-Step 'Detección previa (no instalado)' (-not (Test-Detected))
-$t = Measure-Command {{ $code = Invoke-Cmd {ps_quote(cfg.install_command)} }}
-Step 'Instalación' ($code -in $ok) ("código $code, {{0:N0}} s" -f $t.TotalSeconds)
-Step 'Detección tras instalar' (Test-Detected)
-if (-not $SkipUninstall) {{
-    $code = Invoke-Cmd {ps_quote(cfg.uninstall_command)}
-    Step 'Desinstalación' ($code -in $ok) "código $code"
-    Step 'Detección tras desinstalar (no instalado)' (-not (Test-Detected))
-}}
-$Report.Passed = -not ($Report.Steps | Where-Object {{ -not $_.Ok }})
-$Report | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $PSScriptRoot 'sandbox-result.json') -Encoding UTF8
-if ($Report.Passed) {{ Write-Host 'PRUEBA SUPERADA' -ForegroundColor Green }} else {{ Write-Host 'PRUEBA FALLIDA' -ForegroundColor Red }}
-"""
+    test_ps1 = test_package_script(cfg, intunewin_name)
     wsb = """<Configuration>
   <MappedFolders>
     <MappedFolder>
@@ -659,8 +661,9 @@ def _detection_ps_block(cfg: AppConfig) -> str:
             return (f"    $v = Get-ItemProperty -Path {ps_quote(kp)} -Name {ps_quote(d.value_name)} -ErrorAction SilentlyContinue\n"
                     "    return [bool]$v")
         return f"    return Test-Path {ps_quote(kp)}"
-    return ("    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Detect.ps1')\n"
-            "    return ($LASTEXITCODE -eq 0 -and $out)")
+    # Igual que Intune: el script de detección se ejecuta como SYSTEM, en 64 bits y con límite de tiempo
+    return ("    $r = Invoke-PackageCommand ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"' + $DetectScript + '\"') 'deteccion' 5\n"
+            "    return (-not $r.TimedOut -and $r.ExitCode -eq 0 -and \"$($r.Output)\".Trim().Length -gt 0)")
 
 
 def readme(cfg: AppConfig, analysis: dict, intunewin_name: str, checks: list[dict]) -> str:

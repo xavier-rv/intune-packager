@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 import uuid
 import zipfile
@@ -29,6 +30,44 @@ def _link_or_copy(src, dst):
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
+
+
+def sandbox_running() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq WindowsSandbox*"], capture_output=True, text=True,
+                             timeout=15, **chk.NO_WINDOW).stdout
+        return "WindowsSandbox" in out
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def normalize_test_result(raw: dict) -> dict:
+    """Convierte el JSON de Test-Package.ps1 (claves PascalCase) a un formato estable."""
+    def get(d, key, default=None):
+        for k in (key, key[:1].upper() + key[1:]):
+            if isinstance(d, dict) and k in d:
+                return d[k]
+        return default
+    steps = get(raw, "steps") or []
+    if isinstance(steps, dict):          # ConvertTo-Json de un único elemento
+        steps = [steps]
+    status = get(raw, "status")
+    if status not in ("running", "passed", "failed"):
+        raise ValueError("estado desconocido")
+    procs = get(raw, "processes") or []
+    if isinstance(procs, str):
+        procs = [procs]
+    result = {
+        "status": status, "app": get(raw, "app", ""), "run_as": get(raw, "runAs", ""),
+        "timeout_minutes": get(raw, "timeoutMinutes"), "computer": get(raw, "computer", ""),
+        "started": get(raw, "started"), "updated": get(raw, "updated"), "current": get(raw, "current"),
+        "verdict": get(raw, "verdict", ""), "hint": get(raw, "hint", ""), "processes": list(procs),
+        "steps": [{"name": str(get(st, "name", "")), "ok": bool(get(st, "ok", False)),
+                   "detail": str(get(st, "detail", "") or ""), "seconds": get(st, "seconds", 0)} for st in steps],
+    }
+    return result
 
 
 class JobError(Exception):
@@ -285,6 +324,8 @@ class Job:
                     ctype = zipfile.ZIP_STORED if p.suffix == ".intunewin" else zipfile.ZIP_DEFLATED
                     z.write(p, rel.as_posix(), compress_type=ctype)
 
+        m.pop("sandbox", None)            # el resultado de una prueba anterior ya no vale
+        m.pop("sandbox_started", None)
         m.update({"status": "built" if verification["ok"] else "verify_failed", "verification": verification,
                   "intunewin": name, "bundle": bundle.name, "intunewin_size": pkg.stat().st_size})
         self.save(m)
@@ -361,6 +402,11 @@ class Job:
             raise JobError("Fichero no disponible: genera primero el paquete", 404)
         return p
 
+    # ------------------------------------------------------------------ prueba real de instalación
+    @property
+    def sandbox_result_path(self) -> Path:
+        return self.output / "sandbox-result.json"
+
     def launch_sandbox(self) -> str:
         if os.name != "nt":
             raise JobError("Windows Sandbox solo está disponible al ejecutar la app en Windows")
@@ -368,6 +414,50 @@ class Job:
         if not wsb.exists():
             raise JobError("Genera primero el paquete")
         if not Path(os.environ.get("WINDIR", "C:\\Windows"), "System32", "WindowsSandbox.exe").exists():
-            raise JobError("Windows Sandbox no está habilitado en este equipo")
+            raise JobError("Windows Sandbox no está habilitado en este equipo. Actívalo con: "
+                           "Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All")
+        if sandbox_running():
+            raise JobError("Ya hay un Windows Sandbox abierto (Windows solo permite uno): ciérralo y vuelve a intentarlo")
+        # La carpeta mapeada debe ser la de este paquete; se limpian resultados anteriores
+        text = re.sub(r"<HostFolder>.*?</HostFolder>", f"<HostFolder>{self.output.resolve()}</HostFolder>",
+                      wsb.read_text(encoding="utf-8"))
+        wsb.write_text(text, encoding="utf-8")
+        self.sandbox_result_path.unlink(missing_ok=True)
+        shutil.rmtree(self.output / "sandbox-logs", ignore_errors=True)
+        m = self.meta()
+        m["sandbox_started"] = time.time()
+        m.pop("sandbox", None)
+        self.save(m)
         os.startfile(str(wsb))  # type: ignore[attr-defined]
-        return "Windows Sandbox iniciado"
+        return "Windows Sandbox iniciado: la prueba arranca sola en cuanto se abre"
+
+    def sandbox_status(self) -> dict:
+        m = self.meta()
+        raw = None
+        if self.sandbox_result_path.is_file():
+            try:
+                raw = json.loads(self.sandbox_result_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                raw = None  # se está escribiendo en este momento
+        result = normalize_test_result(raw) if raw else m.get("sandbox")
+        if result and result["status"] in ("passed", "failed") and raw:
+            m["sandbox"] = result
+            self.save(m)
+        return {"started": m.get("sandbox_started"), "result": result,
+                "logs": (self.output / "sandbox-logs").is_dir()}
+
+    def import_sandbox_result(self, stream) -> dict:
+        data = stream.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
+            raise JobError("El fichero es demasiado grande para ser un sandbox-result.json")
+        try:
+            raw = json.loads(data.decode("utf-8-sig"))
+            result = normalize_test_result(raw)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise JobError(f"No es un sandbox-result.json válido: {exc}") from exc
+        m = self.meta()
+        if result.get("app") and m.get("config") and result["app"] != m["config"].get("display_name"):
+            result["warning"] = f"El resultado es de «{result['app']}», no de este paquete"
+        m["sandbox"] = result
+        self.save(m)
+        return result

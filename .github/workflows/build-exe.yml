@@ -21,6 +21,11 @@ jobs:
       - name: Pruebas (incluye sintaxis PowerShell real de Windows)
         run: python -m pytest -q --ignore=tests/test_ui.py
 
+      - name: Pruebas reales de instalación como SYSTEM (MSI, detección y cuelgues con límite de tiempo)
+        env:
+          RUN_WINDOWS_E2E: "1"
+        run: python -m pytest -v tests/test_windows_e2e.py -s
+
       - name: Compilar .exe
         run: pyinstaller packaging/IntunePackager.spec --noconfirm --clean
 

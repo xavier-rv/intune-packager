@@ -9,7 +9,8 @@ ROOT = Path(SPECPATH).parent
 a = Analysis(
     [str(ROOT / "run.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "app" / "static"), "app/static")],
+    datas=[(str(ROOT / "app" / "static"), "app/static"),
+           (str(ROOT / "app" / "test_package_template.ps1"), "app")],
     hiddenimports=collect_submodules("uvicorn") + collect_submodules("app") + ["multipart", "python_multipart"]
     + (["webview", "webview.platforms.edgechromium", "webview.platforms.winforms", "clr"] if sys.platform == "win32" else []),
     excludes=["tkinter", "pytest", "playwright", "PIL", "numpy"],

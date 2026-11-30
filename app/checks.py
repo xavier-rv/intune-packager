@@ -157,12 +157,13 @@ def run_checks(cfg: AppConfig, analysis: dict, source: Path) -> list[dict]:
         if analysis.get("execution_level") == "requireAdministrator" and cfg.install_context == "user":
             c.add("cmd.elevation", "Comandos", "Elevación compatible con el contexto", "fail",
                   "El EXE requiere administrador pero se instalará en contexto de usuario")
-    if kind == "msi" and not cfg.use_wrapper:
+    # Con wrapper, los parámetros del MSI están en install_args; sin él, en el comando
+    msi_text = (cfg.install_args if cfg.use_wrapper else cfg.install_command) if kind in ("msi", "msp") else ""
+    if kind in ("msi", "msp"):
         c.ok("cmd.msi.quiet", "Comandos", "msiexec en modo silencioso",
-             re.search(r"/q(n|b-?|uiet)?\b", cfg.install_command, re.I) is not None,
-             "Incluye /qn", "Falta /qn: aparecerá la interfaz del MSI")
-    if "msiexec" in cfg.install_command.lower() and "/i" in cfg.install_command.lower() \
-            and "norestart" not in cfg.install_command.lower() and cfg.restart_behavior == "suppress":
+             re.search(r"/q(n|b-?|uiet)?\b", msi_text, re.I) is not None,
+             "Incluye /qn", "Falta /qn: aparecerá la interfaz del MSI y se quedará esperando")
+    if kind in ("msi", "msp") and "norestart" not in msi_text.lower() and cfg.restart_behavior == "suppress":
         c.add("cmd.norestart", "Comandos", "Reinicio suprimido", "warn",
               "Añade /norestart para que el MSI no reinicie el equipo")
     burn = analysis.get("burn") or {}
@@ -187,6 +188,27 @@ def run_checks(cfg: AppConfig, analysis: dict, source: Path) -> list[dict]:
         if ext.get("unresolved_properties"):
             c.add("burn.props", "Comandos", "Propiedades del bundle no aplicadas", "warn",
                   "Dependían de valores que solo conoce el asistente: " + ", ".join(ext["unresolved_properties"]))
+    # ---------------------------------------------------------------- Límites de tiempo
+    if cfg.use_wrapper:
+        margin = cfg.max_runtime - cfg.install_timeout
+        if margin <= 0:
+            c.add("timeout.order", "Límite de tiempo", "Límite del wrapper menor que el de Intune", "fail",
+                  f"Wrapper {cfg.install_timeout} min ≥ Intune {cfg.max_runtime} min: Intune cortaría antes "
+                  "y no quedaría diagnóstico. Baja el límite del wrapper o sube el tiempo máximo")
+        elif margin < 5:
+            c.add("timeout.order", "Límite de tiempo", "Límite del wrapper menor que el de Intune", "warn",
+                  f"Solo {margin} min de margen: deja al menos 5 para que el wrapper registre el diagnóstico")
+        else:
+            c.add("timeout.order", "Límite de tiempo", "Límite del wrapper menor que el de Intune", "pass",
+                  f"El wrapper corta a los {cfg.install_timeout} min con diagnóstico; Intune, a los {cfg.max_runtime}")
+    else:
+        c.add("timeout.order", "Límite de tiempo", "Límite de tiempo con diagnóstico", "warn",
+              f"Sin wrapper, el único límite es el de Intune ({cfg.max_runtime} min): si el instalador se cuelga "
+              "no quedará registro de por qué. Activa el wrapper PowerShell")
+    if cfg.max_runtime > 120:
+        c.add("timeout.long", "Límite de tiempo", "Tiempo máximo razonable", "warn",
+              f"{cfg.max_runtime} min: si se cuelga, el equipo tardará mucho en informar del fallo")
+
     if kind == "msix":
         c.add("cmd.msix", "Comandos", "Alternativa nativa para MSIX", "info",
               "Intune admite MSIX como 'Aplicación de línea de negocio' sin .intunewin; "

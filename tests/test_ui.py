@@ -80,7 +80,9 @@ def test_msi_happy_path(page, fixtures):
     assert "{11111111-2222-3333-4444-555555555555}" in page.inner_text("#aDetails")
     page.click('[data-panel="2"] [data-goto="3"]')
     page.wait_for_selector("#previewTabs .tab")
-    assert page.input_value('[name="install_command"]') == 'msiexec.exe /i "sample.msi" /qn /norestart'
+    assert page.input_value('[name="install_command"]').endswith("-File .\\Install.ps1")
+    assert page.input_value('[name="install_args"]') == "/qn /norestart"
+    assert page.input_value('[name="install_timeout"]') == "30"
     page.click('[data-tab="detection"]')
     assert "active" in page.get_attribute('#detSeg [data-det="msi"]', "class")
     page.click('[data-panel="3"] [data-goto="4"]')
@@ -261,7 +263,7 @@ def test_verdict_and_portal_values(page, fixtures):
     page.wait_for_selector("#buildDone:not(.hidden)", timeout=30000)
     portal = page.inner_text("#portalValues")
     for expected in ("sample.intunewin", "Contoso Demo App", "Contoso Ltd",
-                     'msiexec.exe /i "sample.msi" /qn /norestart', "{11111111-2222-3333-4444-555555555555}",
+                     "Install.ps1", "{11111111-2222-3333-4444-555555555555}", "Tiempo de instalación necesario",
                      "Sistema", "Comportamiento de reinicio del dispositivo"):
         assert expected in portal, expected
 
@@ -326,9 +328,34 @@ def test_burn_bundle_extraction_flow(page, fixtures):
     assert "MbaPrereq" in page.inner_text("#burnCard")
     page.click('[data-panel="2"] [data-goto="3"]')
     page.click('[data-tab="program"]')
-    assert 'INSTALLFOLDER="C:\\Program Files\\Contoso\\Suite 5"' in page.input_value('[name="install_command"]')
+    assert 'INSTALLFOLDER="C:\\Program Files\\Contoso\\Suite 5"' in page.input_value('[name="install_args"]')
     page.click('[data-panel="3"] [data-goto="4"]')
     page.wait_for_selector(".check-item")
     page.click("#btnToBuild")
     page.wait_for_selector("#buildDone:not(.hidden)", timeout=30000)
     assert page.locator("#verifyList .st.fail").count() == 0
+
+
+def test_real_install_test_card(page, fixtures, tmp_path):
+    import json
+    page.set_input_files("#fileInput", str(fixtures / "sample.msi"))
+    page.wait_for_selector('[data-panel="2"]:not(.hidden)')
+    page.click('[data-panel="2"] [data-goto="3"]')
+    page.click('[data-panel="3"] [data-goto="4"]')
+    page.wait_for_selector(".check-item")
+    page.click("#btnToBuild")
+    page.wait_for_selector("#buildDone:not(.hidden)", timeout=30000)
+    assert page.is_visible("#testCard")
+    assert "Start-SandboxTest.cmd" in page.inner_text("#testBody")       # este equipo no tiene Sandbox
+    result = {"App": "Contoso Demo App", "Status": "failed", "RunAs": "System", "TimeoutMinutes": 35,
+              "Steps": [{"Name": "Descifrar y verificar el .intunewin", "Ok": True, "Detail": "ok", "Seconds": 2},
+                        {"Name": "Instalación", "Ok": False, "Detail": "no terminó en 35 min", "Seconds": 2100}],
+              "Verdict": "Falló: Instalación", "Hint": "El instalador se quedó esperando.",
+              "Processes": ["setup.exe (PID 42): setup.exe /quiet"]}
+    f = tmp_path / "sandbox-result.json"
+    f.write_text(json.dumps(result), encoding="utf-8-sig")
+    page.set_input_files("#testImport", str(f))
+    page.wait_for_selector("#testCard.fail")
+    body = page.inner_text("#testBody")
+    assert "Falló: Instalación" in body and "setup.exe (PID 42)" in body and "no terminó en 35 min" in body
+    assert "como SYSTEM" in page.inner_text("#testMeta") and "límite 35 min" in page.inner_text("#testMeta")

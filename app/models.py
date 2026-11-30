@@ -62,6 +62,8 @@ class AppConfig(BaseModel):
     install_context: Literal["system", "user"] = "system"
     restart_behavior: Literal["suppress", "allow", "basedOnReturnCode", "force"] = "suppress"
     max_runtime: int = Field(60, ge=1, le=1440)
+    # Límite propio del wrapper: si el instalador no termina, se registra el diagnóstico y se cierra
+    install_timeout: int = Field(30, ge=1, le=1440)
     architecture: Literal["x64", "x86", "arm64", "x64x86", "all"] = "x64x86"
     min_os: str = "W10_21H2"
     min_disk_mb: int | None = None

@@ -328,7 +328,7 @@
 
   /* ------------------------------------------------------------ 3. configuración */
   const form = $("#cfgForm");
-  const NUMERIC = new Set(["max_runtime", "min_disk_mb", "min_memory_mb"]);
+  const NUMERIC = new Set(["max_runtime", "install_timeout", "min_disk_mb", "min_memory_mb"]);
 
   function fillForm(cfg) {
     for (const el of form.elements) {
@@ -562,14 +562,83 @@
     $("#outFiles").innerHTML = b.outputs.map((n) => `<a class="out-file" href="${base}${encodeURIComponent(n)}" data-dl="${esc(n)}" download>${ico(n)} <span>${esc(n)}</span></a>`).join("");
     const tenant = state.config.tenant_id || "contoso.onmicrosoft.com";
     $("#uploadCmd").textContent = `.\\Upload-ToIntune.ps1 -TenantId ${tenant}`;
-    $("#sandboxBox").innerHTML = state.system.sandbox
-      ? `<button class="btn" id="btnSandbox">🧪 Probar ahora en Windows Sandbox</button>`
-      : `<div class="hint">Para la prueba real de instalación, descarga el ZIP en un Windows 10/11 Pro o Enterprise y ejecuta <code>Start-SandboxTest.cmd</code>.</div>`;
-    const sb = $("#btnSandbox");
-    if (sb) sb.onclick = async () => { try { toast((await api(`/api/jobs/${state.job}/sandbox`, { body: {} })).message, "ok"); } catch (err) { toast(err.message, "error"); } };
+    renderTest(null);
+    refreshTest();
     renderPortal(b.intunewin);
     toast(v.ok ? "Paquete generado y verificado" : "Verificación fallida", v.ok ? "ok" : "error");
   }
+  /* ------------------------------------------------------------ prueba real de instalación */
+  function renderTest(st) {
+    const r = st && st.result;
+    const card = $("#testCard");
+    card.classList.toggle("pass", r?.status === "passed");
+    card.classList.toggle("fail", r?.status === "failed");
+    let body = "";
+    if (r) {
+      const steps = r.steps.map((x) => `<li><span class="st ${x.ok ? "pass" : "fail"}">${x.ok ? "✓" : "✕"}</span>${esc(x.name)}
+        <span class="vd">${esc(x.detail)}${x.seconds ? ` · ${Number(x.seconds).toFixed(0)} s` : ""}</span></li>`).join("");
+      const cur = r.status === "running" && r.current ? `<li><span class="st run">…</span>${esc(r.current)}<span class="vd">en curso</span></li>` : "";
+      const verdict = r.status === "passed"
+        ? `<div class="test-result pass"><b>✓ Prueba superada</b>${esc(r.verdict)}</div>`
+        : r.status === "failed"
+          ? `<div class="test-result fail"><b>✕ ${esc(r.verdict)}</b>${esc(r.hint || "")}
+             ${r.processes?.length ? `<pre>Procesos que se quedaron colgados:\n${r.processes.map(esc).join("\n")}</pre>` : ""}</div>`
+          : `<div class="test-result" style="border-color:var(--border)"><b>Prueba en curso…</b>Se actualiza sola. Si Windows Sandbox no avanza, revisa su ventana.</div>`;
+      body = verdict + `<ul class="test-steps">${steps}${cur}</ul>` + (r.warning ? `<div class="hint warn">${esc(r.warning)}</div>` : "");
+      $("#testMeta").textContent = [r.run_as && `como ${r.run_as === "System" ? "SYSTEM" : "usuario"}`,
+        r.timeout_minutes && `límite ${r.timeout_minutes} min`, r.computer].filter(Boolean).join(" · ");
+    } else {
+      body = state.system.sandbox ? "" : `<div class="hint">Este equipo no tiene Windows Sandbox activo. Descarga el ZIP en un Windows 10/11 Pro o Enterprise,
+        ejecuta <code>Start-SandboxTest.cmd</code> y carga aquí el <code>sandbox-result.json</code> que genera.</div>`;
+      $("#testMeta").textContent = "";
+    }
+    $("#testBody").innerHTML = body;
+    const running = r?.status === "running";
+    $("#testActions").innerHTML = `
+      ${state.system.sandbox ? `<button class="btn ${r ? "" : "primary"}" id="btnSandbox" ${running ? "disabled" : ""}>🧪 ${r ? "Repetir prueba" : "Probar en Windows Sandbox"}</button>` : ""}
+      <label class="btn small ghost"><input type="file" id="testImport" accept=".json,application/json" hidden>Cargar resultado (.json)</label>
+      ${st?.logs && state.desktop ? `<button class="btn small ghost" id="btnTestLogs">Abrir logs</button>` : ""}`;
+    const sb = $("#btnSandbox");
+    if (sb) sb.onclick = startSandboxTest;
+    $("#testImport").onchange = importTestResult;
+    const lg = $("#btnTestLogs");
+    if (lg) lg.onclick = () => nativeApi()?.open_folder(state.job);
+  }
+  async function refreshTest() {
+    if (!state.job) return;
+    try {
+      const st = await api(`/api/jobs/${state.job}/sandbox`);
+      renderTest(st);
+      clearTimeout(state.testTimer);
+      const r = st.result;
+      const waiting = st.started && !r && Date.now() / 1000 - st.started < 1800;   // arrancando el Sandbox
+      if (r?.status === "running" || waiting) state.testTimer = setTimeout(refreshTest, 3000);
+      else if (r && r.status !== "running" && state.testWatching) {
+        state.testWatching = false;
+        toast(r.status === "passed" ? "Prueba de instalación superada" : "La prueba de instalación ha fallado", r.status === "passed" ? "ok" : "error");
+      }
+    } catch { /* trabajo eliminado o sin paquete */ }
+  }
+  async function startSandboxTest() {
+    try {
+      const d = await api(`/api/jobs/${state.job}/sandbox`, { body: {} });
+      toast(d.message, "ok");
+      state.testWatching = true;
+      $("#testBody").innerHTML = `<div class="test-result" style="border-color:var(--border)"><b>Abriendo Windows Sandbox…</b>La prueba empezará sola en cuanto arranque (puede tardar un minuto).</div>`;
+      setTimeout(refreshTest, 3000);
+    } catch (err) { toast(err.message, "error"); }
+  }
+  async function importTestResult(e) {
+    const f = e.target.files[0]; e.target.value = "";
+    if (!f) return;
+    const fd = new FormData(); fd.append("file", f);
+    try {
+      await api(`/api/jobs/${state.job}/sandbox/result`, { body: fd });
+      toast("Resultado cargado", "ok");
+      refreshTest();
+    } catch (err) { toast(err.message, "error"); }
+  }
+
   function renderPortal(intunewin) {
     const c = state.config, d = c.detection;
     const ctx = { system: "Sistema", user: "Usuario" };
@@ -591,6 +660,7 @@
       ["Comando de instalación", c.install_command], ["Comando de desinstalación", c.uninstall_command],
       ["Permitir desinstalación disponible", c.allow_available_uninstall ? "Sí" : "No"],
       ["Comportamiento de instalación", ctx[c.install_context]],
+      ["Tiempo de instalación necesario (minutos)", c.max_runtime],
       ["Comportamiento de reinicio del dispositivo", rb[c.restart_behavior]],
       ["Arquitectura del sistema operativo", arch[c.architecture]], ["Sistema operativo mínimo", os],
       ["Espacio en disco necesario (MB)", c.min_disk_mb], ["Memoria física necesaria (MB)", c.min_memory_mb],

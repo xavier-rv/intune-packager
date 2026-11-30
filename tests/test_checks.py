@@ -60,10 +60,15 @@ def test_command_length_limit(tmp_path, fixtures):
 
 def test_msi_quiet_and_norestart(tmp_path, fixtures):
     src, a, c = setup_src(tmp_path, fixtures / "sample.msi")
-    c.install_command = 'msiexec /i "sample.msi"'
+    c.install_args = ""                                  # con wrapper, los parámetros van aquí
     items = chk.run_checks(c, a, src)
     assert status(items, "cmd.msi.quiet") == "fail"
     assert status(items, "cmd.norestart") == "warn"
+    c.use_wrapper = False
+    c.install_command = 'msiexec /i "sample.msi"'
+    items = chk.run_checks(c, a, src)
+    assert status(items, "cmd.msi.quiet") == "fail"
+    assert status(items, "timeout.order") == "warn"      # sin wrapper no hay diagnóstico propio
 
 
 def test_msi_context_mismatch(tmp_path, fixtures):

@@ -66,6 +66,9 @@ def check(cfg, a, label):
         errs = lex_errors(text)
         assert not errs, f"{label} · {fname}: {errs}\n{text}"
         assert try_has_handler(text), f"{label} · {fname}: try sin catch"
+        # Llaves dobles = restos de plantillas Python mal escapadas (crean bloques que no se ejecutan)
+        code = executable_text(text)
+        assert "{{" not in code and "}}" not in code, f"{label} · {fname}: llaves dobles en el código"
 
 
 INSTALLERS = ["sample.msi", "nsis_setup.exe", "plain.exe", "app.msix", "Set-Thing.ps1",

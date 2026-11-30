@@ -174,10 +174,12 @@ def test_api_extract_flow(client, bundle, tmp_path):
     d = r.json()
     assert d["config"]["setup_file"] == "ContosoInstaller.msi"
     assert {f["path"] for f in d["files"]} == {"ContosoInstaller.msi", "cab1.cab"}     # el bundle se elimina
-    cmd = d["config"]["install_command"]
-    assert cmd.startswith('msiexec.exe /i "ContosoInstaller.msi" /qn /norestart')
-    assert 'INSTALLFOLDER="C:\\Program Files\\Contoso\\Suite 5"' in cmd
-    assert "ARPSYSTEMCOMPONENT" not in cmd                       # ocultaría la app en "Aplicaciones instaladas"
+    args = d["config"]["install_args"]
+    assert args.startswith("/qn /norestart")
+    assert 'INSTALLFOLDER="C:\\Program Files\\Contoso\\Suite 5"' in args
+    assert "ARPSYSTEMCOMPONENT" not in args                     # ocultaría la app en "Aplicaciones instaladas"
+    install_ps1 = client.post(f"/api/jobs/{jid}/preview", json=d["config"]).json()["Install.ps1"]
+    assert "msiexec.exe" in install_ps1 and "INSTALLFOLDER" in install_ps1
     assert d["config"]["detection"]["type"] == "msi"
     assert d["config"]["detection"]["product_code"] == "{11111111-2222-3333-4444-555555555555}"
     ext = d["analysis"]["extracted_from"]

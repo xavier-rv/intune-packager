@@ -88,7 +88,7 @@ def main() -> None:
     args = ap.parse_args()
 
     setup_logging()
-    log.info("Intune Packager %s (frozen=%s, python=%s)", "1.1.0", FROZEN, sys.version.split()[0])
+    log.info("Intune Packager %s (frozen=%s, python=%s)", "1.2.0", FROZEN, sys.version.split()[0])
     port = free_port(args.host, args.port or (8765 if args.browser or args.server else 0))
     server, thread = start_server(args.host, port)
     url = f"http://{args.host}:{port}/"

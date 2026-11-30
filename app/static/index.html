@@ -201,7 +201,12 @@
                   <option value="allow">Permitir reinicio</option>
                   <option value="force">Forzar reinicio</option>
                 </select></label>
-              <label class="field w-160"><span>Tiempo máx. (min)</span><input name="max_runtime" type="number" min="1" max="1440"></label>
+              <label class="field w-160"><span>Tiempo máx. Intune (min)</span><input name="max_runtime" type="number" min="1" max="1440"></label>
+            </div>
+            <div class="row">
+              <label class="field w-160"><span>Límite del wrapper (min)</span><input name="install_timeout" type="number" min="1" max="1440"></label>
+              <div class="field grow"><span>&nbsp;</span><div class="hint small">Si el instalador no termina en este tiempo, el wrapper anota qué procesos siguen vivos,
+                copia sus logs, los cierra y falla con el código 1460. Debe ser al menos 5 min menor que el tiempo máximo de Intune.</div></div>
             </div>
             <label class="switch-row">
               <input type="checkbox" name="allow_available_uninstall" class="switch">
@@ -364,6 +369,13 @@
             <svg class="i" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Abrir carpeta</button>
         </div>
       </div>
+      <div class="card test-card" id="testCard">
+        <div class="card-head"><h3>Prueba real de instalación</h3><span class="muted small" id="testMeta"></span></div>
+        <p class="muted small">Instala el paquete como <b>SYSTEM</b> (igual que Intune) en un Windows desechable, con límite de tiempo,
+          comprueba la detección, desinstala y recoge los logs. Hazla <b>antes de subirlo a Intune</b>.</p>
+        <div id="testBody"></div>
+        <div class="burn-actions" id="testActions"></div>
+      </div>
       <div class="grid-2">
         <div class="card">
           <h3>Verificación del .intunewin</h3>
@@ -373,7 +385,6 @@
         <div class="card">
           <h3>Ficheros generados</h3>
           <div class="out-files" id="outFiles"></div>
-          <div id="sandboxBox" class="sandbox-box"></div>
         </div>
       </div>
       <div class="card">
@@ -384,7 +395,7 @@
       <div class="card">
         <h3>Siguientes pasos</h3>
         <ol class="next-steps">
-          <li><b>Prueba el paquete</b> en Windows Sandbox o en una VM: ejecuta <code>Start-SandboxTest.cmd</code>. Se instala, se comprueba la detección y se desinstala automáticamente.</li>
+          <li><b>Prueba el paquete</b> con la «Prueba real de instalación» de arriba (o <code>Start-SandboxTest.cmd</code> en otro equipo y carga aquí su resultado).</li>
           <li><b>Súbelo a Intune</b> automáticamente con PowerShell:
             <div class="cmd-copy"><code id="uploadCmd">.\Upload-ToIntune.ps1 -TenantId contoso.onmicrosoft.com</code>
               <button class="btn small ghost" data-copy="uploadCmd">Copiar</button></div>

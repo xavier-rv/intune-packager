@@ -14,7 +14,7 @@ from .jobs import Job, JobError
 from .models import AppConfig
 
 STATIC = Path(__file__).resolve().parent / "static"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 app = FastAPI(title="Intune Packager", version=VERSION)
 
@@ -136,6 +136,16 @@ def download(job_id: str, name: str):
 @app.post("/api/jobs/{job_id}/sandbox")
 def sandbox(job_id: str):
     return {"message": Job(job_id).launch_sandbox()}
+
+
+@app.get("/api/jobs/{job_id}/sandbox")
+def sandbox_status(job_id: str):
+    return Job(job_id).sandbox_status()
+
+
+@app.post("/api/jobs/{job_id}/sandbox/result")
+def sandbox_result(job_id: str, file: UploadFile = File(...)):
+    return {"result": Job(job_id).import_sandbox_result(file.file)}
 
 
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

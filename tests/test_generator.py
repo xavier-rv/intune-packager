@@ -14,9 +14,14 @@ def cfg_for(path, rel=None):
 
 def test_msi_suggestion(fixtures):
     a, c = cfg_for(fixtures / "sample.msi")
-    assert c.use_wrapper is False
-    assert c.install_command == 'msiexec.exe /i "sample.msi" /qn /norestart'
-    assert c.uninstall_command == "msiexec.exe /x {11111111-2222-3333-4444-555555555555} /qn /norestart"
+    assert c.use_wrapper is True          # siempre con wrapper: límite de tiempo y diagnóstico
+    assert c.install_args == "/qn /norestart"
+    assert c.install_command.endswith("-File .\\Install.ps1")
+    assert c.install_timeout < c.max_runtime
+    c.use_wrapper = False                   # sin wrapper sigue generando msiexec directo
+    inst, uninst = g.default_commands(c, a)
+    assert inst == 'msiexec.exe /i "sample.msi" /qn /norestart'
+    assert uninst == "msiexec.exe /x {11111111-2222-3333-4444-555555555555} /qn /norestart"
     assert c.detection.type == "msi"
     assert c.detection.product_code == a["product_code"]
     assert c.detection.version_operator == "greaterThanOrEqual"
@@ -171,7 +176,10 @@ def test_sandbox_files(fixtures):
     a, c = cfg_for(fixtures / "nsis_setup.exe")
     wsb, ps = g.sandbox_files(c, "nsis_setup.intunewin")
     assert "<MappedFolder>" in wsb and "Test-Package.ps1" in wsb
-    assert "HMACSHA256" in ps and "TransformFinalBlock" in ps
+    assert "HMACSHA256" in ps and "CryptoStream" in ps            # descifrado en streaming
+    assert "NT AUTHORITY\\SYSTEM" in ps                            # instala como SYSTEM, igual que Intune
+    assert f"[int]$TimeoutMinutes = {c.install_timeout + 5}" in ps  # algo más que el wrapper
+    assert "__" not in ps.replace("$__", "")                       # sin marcadores sin sustituir
     assert "Detect.ps1" in ps
 
 

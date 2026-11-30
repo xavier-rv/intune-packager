@@ -20,6 +20,12 @@ Aplicación web local que coge **cualquier instalador** y deja preparado todo lo
    - `Start-SandboxTest.cmd` + `Test-InSandbox.wsb` + `Test-Package.ps1`: prueba completa en Windows Sandbox (descifra el paquete, instala, detecta, desinstala y vuelve a comprobar la detección).
    - `README.md` con los valores para el portal y `report.json`.
 
+## Límites de tiempo y prueba real de instalación
+
+- **El wrapper siempre tiene límite de tiempo** (por defecto 30 min, configurable y siempre por debajo del máximo de Intune). Si el instalador no termina, anota en el log qué procesos siguen vivos y con qué línea de comandos, copia los logs recientes del instalador, cierra todo el árbol de procesos y devuelve **1460 (ERROR_TIMEOUT)**. Así Intune muestra un fallo claro en lugar de quedarse en "Instalando".
+- **Prueba real de instalación** (`Test-Package.ps1`, en Windows Sandbox con un clic o en cualquier VM): descifra el `.intunewin`, instala **como SYSTEM** (igual que Intune), comprueba la detección (también como SYSTEM), desinstala y vuelve a comprobarla. Todo con límite de tiempo. El progreso y el resultado se ven en la app, y los logs quedan en `sandbox-logs\`.
+- En cada compilación, GitHub ejecuta esta prueba de verdad en Windows con un MSI y con un instalador que se cuelga a propósito.
+
 ## Arranque
 
 ### Con el ejecutable (recomendado)
