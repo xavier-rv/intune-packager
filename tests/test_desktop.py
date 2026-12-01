@@ -258,3 +258,24 @@ def test_settings_roundtrip(client):
     assert client.put("/api/settings", json={"theme": "light", "otra": "cosa"}).json() == {"theme": "light"}
     assert client.get("/api/settings").json() == {"theme": "light"}
     assert client.put("/api/settings", json={"theme": "rojo"}).json() == {"theme": "light"}   # valor inválido ignorado
+
+
+@pytest.mark.skipif(os.name != "nt", reason="registro y API de Windows")
+def test_windows_environment_facts_complete():
+    """Todos los datos del entorno deben poder leerse en Windows (ninguno con «(error: …)»)."""
+    from app import diagnostics
+    facts = diagnostics.environment_facts()
+    for key in ("elevado", "usuario", "proxy", "windows", "modo"):
+        assert key in facts, key
+    errors = {k: v for k, v in facts.items() if isinstance(v, str) and v.startswith("(error")}
+    assert not errors, errors
+    assert "build" in facts["windows"]
+    assert diagnostics.mark_start() is not None and diagnostics._filetime_age() is not None
+
+
+def test_one_failing_fact_does_not_hide_the_others():
+    from app import diagnostics
+    facts = {}
+    diagnostics._safe(facts, "malo", lambda: 1 / 0)
+    diagnostics._safe(facts, "bueno", lambda: "ok")
+    assert facts["bueno"] == "ok" and "ZeroDivisionError" in facts["malo"]

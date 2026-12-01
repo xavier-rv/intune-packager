@@ -74,43 +74,59 @@ def _reg(hive, path: str, value: str):
         return None
 
 
+def _safe(facts: dict, key: str, fn) -> None:
+    """Un dato que falle no debe impedir que se registren los demás."""
+    try:
+        value = fn()
+        if value is not None:
+            facts[key] = value
+    except Exception as exc:
+        facts[key] = f"(error: {type(exc).__name__}: {exc})"
+
+
 def environment_facts() -> dict:
     """Datos que explican fallos de WebView2 o arranques lentos. Solo lecturas del registro."""
     facts: dict = {"python": sys.version.split()[0], "frozen": bool(getattr(sys, "frozen", False)),
                    "exe": sys.executable, "pid": os.getpid()}
-    facts["onefile"] = bool(getattr(sys, "_MEIPASS", None)) and \
-        os.path.normcase(str(getattr(sys, "_MEIPASS", ""))).startswith(os.path.normcase(os.environ.get("TEMP", "\0")))
+    meipass = str(getattr(sys, "_MEIPASS", "") or "")
+    facts["modo"] = ("un solo .exe (se descomprime en cada arranque)" if meipass and
+                     os.path.normcase(meipass).startswith(os.path.normcase(os.environ.get("TEMP", "\0")))
+                     else "carpeta" if getattr(sys, "frozen", False) else "python")
     if os.name != "nt":
         return facts
     import ctypes
     import winreg
-    try:
-        facts["elevado"] = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
-    except Exception:
-        pass
-    facts["usuario"] = os.environ.get("USERNAME")
+    _safe(facts, "elevado", lambda: bool(ctypes.windll.shell32.IsUserAnAdmin()))  # type: ignore[attr-defined]
+    _safe(facts, "usuario", lambda: os.environ.get("USERNAME"))
     clients = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-    for label, hive, path in (("webview2_equipo", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node" + clients[8:]),
-                              ("webview2_usuario", winreg.HKEY_CURRENT_USER, clients)):
-        v = _reg(hive, path, "pv")
-        if v:
-            facts[label] = v
+    _safe(facts, "webview2_equipo", lambda: _reg(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node" + clients[8:], "pv"))
+    _safe(facts, "webview2_usuario", lambda: _reg(winreg.HKEY_CURRENT_USER, clients, "pv"))
     ie = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings"
-    facts["proxy"] = {"activo": _reg(winreg.HKEY_CURRENT_USER, ie, "ProxyEnable"),
-                      "servidor": _reg(winreg.HKEY_CURRENT_USER, ie, "ProxyServer"),
-                      "pac": _reg(winreg.HKEY_CURRENT_USER, ie, "AutoConfigURL"),
-                      "autodetectar": _reg(winreg.HKEY_CURRENT_USER, ie, "AutoDetect")}
-    policies = []
-    for hive, hname in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
-        for sub in (r"SOFTWARE\Policies\Microsoft\Edge", r"SOFTWARE\Policies\Microsoft\Edge\WebView2",
-                    r"SOFTWARE\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder"):
-            try:
-                with winreg.OpenKey(hive, sub) as k:
-                    policies.append(f"{hname}\\{sub} ({winreg.QueryInfoKey(k)[1]} valores)")
-            except OSError:
-                pass
-    facts["politicas_edge"] = policies or None
-    facts["windows"] = sys.getwindowsversion()._asdict() if hasattr(sys, "getwindowsversion") else None
+    _safe(facts, "proxy", lambda: {
+        "activo": _reg(winreg.HKEY_CURRENT_USER, ie, "ProxyEnable"),
+        "servidor": _reg(winreg.HKEY_CURRENT_USER, ie, "ProxyServer"),
+        "pac": _reg(winreg.HKEY_CURRENT_USER, ie, "AutoConfigURL"),
+        "autodetectar": _reg(winreg.HKEY_CURRENT_USER, ie, "AutoDetect")})
+
+    def policies():
+        found = []
+        for hive, hname in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
+            for sub in (r"SOFTWARE\Policies\Microsoft\Edge", r"SOFTWARE\Policies\Microsoft\Edge\WebView2",
+                        r"SOFTWARE\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder"):
+                try:
+                    with winreg.OpenKey(hive, sub) as k:
+                        found.append(f"{hname}\\{sub} ({winreg.QueryInfoKey(k)[1]} valores)")
+                except OSError:
+                    pass
+        return found or None
+
+    _safe(facts, "politicas_edge", policies)
+
+    def windows():
+        v = sys.getwindowsversion()
+        return f"{v.major}.{v.minor} build {v.build} ({getattr(v, 'platform_version', '')})"
+
+    _safe(facts, "windows", windows)
     return facts
 
 
