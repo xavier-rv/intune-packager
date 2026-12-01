@@ -15,6 +15,11 @@ _T0 = time.perf_counter()
 _BASE_AGE = 0.0   # segundos transcurridos antes de que Python empezara (extracción del .exe, etc.)
 
 
+def _filetime_to_age(ticks: int, now: float) -> float:
+    """FILETIME (intervalos de 100 ns desde 1601) → segundos transcurridos hasta `now` (epoch Unix)."""
+    return max(0.0, now - (ticks / 1e7 - 11644473600))
+
+
 def _filetime_age() -> float | None:
     """Segundos desde la creación de ESTE proceso (Windows)."""
     if os.name != "nt":
@@ -22,15 +27,20 @@ def _filetime_age() -> float | None:
     try:
         import ctypes
         from ctypes import wintypes
-        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)      # propia: no toca los tipos de ctypes.windll
+        k32.GetCurrentProcess.argtypes = []
         k32.GetCurrentProcess.restype = wintypes.HANDLE
+        ft = ctypes.POINTER(wintypes.FILETIME)
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE, ft, ft, ft, ft]
+        k32.GetProcessTimes.restype = wintypes.BOOL
         created, a, b, c = (wintypes.FILETIME() for _ in range(4))
         if not k32.GetProcessTimes(k32.GetCurrentProcess(), ctypes.byref(created), ctypes.byref(a),
                                    ctypes.byref(b), ctypes.byref(c)):
+            log.warning("GetProcessTimes falló (error %s)", ctypes.get_last_error())
             return None
-        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
-        return max(0.0, time.time() - (ticks / 1e7 - 11644473600))
+        return _filetime_to_age((created.dwHighDateTime << 32) | created.dwLowDateTime, time.time())
     except Exception:
+        log.exception("No se pudo leer la hora de creación del proceso")
         return None
 
 

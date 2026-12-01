@@ -270,7 +270,9 @@ def test_windows_environment_facts_complete():
     errors = {k: v for k, v in facts.items() if isinstance(v, str) and v.startswith("(error")}
     assert not errors, errors
     assert "build" in facts["windows"]
-    assert diagnostics.mark_start() is not None and diagnostics._filetime_age() is not None
+    age = diagnostics._filetime_age()
+    assert age is not None and 0 <= age < 3600, age        # la llamada a la API de Windows funciona
+    assert "proceso_s" in diagnostics.mark_start()
 
 
 def test_one_failing_fact_does_not_hide_the_others():
@@ -279,3 +281,12 @@ def test_one_failing_fact_does_not_hide_the_others():
     diagnostics._safe(facts, "malo", lambda: 1 / 0)
     diagnostics._safe(facts, "bueno", lambda: "ok")
     assert facts["bueno"] == "ok" and "ZeroDivisionError" in facts["malo"]
+
+
+def test_filetime_conversion():
+    from app import diagnostics
+    now = 1_800_000_000.0                              # un instante cualquiera (epoch Unix)
+    started = now - 42.5
+    ticks = int((started + 11644473600) * 1e7)         # el mismo instante expresado como FILETIME
+    assert abs(diagnostics._filetime_to_age(ticks, now) - 42.5) < 1e-3
+    assert diagnostics._filetime_to_age(ticks, started - 10) == 0.0     # nunca negativo
