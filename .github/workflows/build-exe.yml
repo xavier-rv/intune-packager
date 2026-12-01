@@ -51,7 +51,7 @@ jobs:
             "Análisis OK: $($res.analysis.product_name) -> $($res.summary.verdict)"
           } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
-      - name: Medir el arranque (carpeta frente a un solo .exe) y comprobar la ventana
+      - name: Medir el arranque (carpeta frente a un solo .exe, en frío y en caliente)
         shell: pwsh
         run: |
           $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
@@ -68,15 +68,19 @@ jobs:
                 if (Test-Path $log) { $loaded = (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match 'Interfaz cargada en la ventana' }
               }
               $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-              "=== $Label : $secs s hasta que la interfaz cargó ==="
-              Get-Content $log
+              Write-Host "=== $Label : $secs s hasta que la interfaz cargó ==="
+              Get-Content $log | Where-Object { $_ -match '\[tiempo\]|modo =' } | Write-Host
               if (-not $loaded) { throw "$Label : la interfaz no cargó en 90 s" }
               return $secs
             } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
           }
-          $dir = Measure-Start 'dist-dir\IntunePackager\IntunePackager.exe' 'CARPETA'
-          $one = Measure-Start 'dist-one\IntunePackager.exe' 'UN SOLO EXE'
-          "RESUMEN  carpeta: $dir s   un solo exe: $one s"
+          $r = [ordered]@{}
+          foreach ($round in 1..3) {
+            $r["carpeta $round"] = Measure-Start 'dist-dir\IntunePackager\IntunePackager.exe' "CARPETA ronda $round"
+            $r["un solo exe $round"] = Measure-Start 'dist-one\IntunePackager.exe' "UN SOLO EXE ronda $round"
+          }
+          "RESUMEN (segundos hasta que la interfaz carga; la ronda 1 es en frío):"
+          $r.GetEnumerator() | ForEach-Object { "  {0,-20} {1}" -f $_.Key, $_.Value }
           Get-ChildItem dist-dir\IntunePackager -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "Carpeta: {0} ficheros, {1:N0} MB" -f $_.Count, ($_.Sum / 1MB) }
           "Un solo exe: {0:N0} MB" -f ((Get-Item dist-one\IntunePackager.exe).Length / 1MB)
 

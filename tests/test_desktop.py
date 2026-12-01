@@ -290,3 +290,18 @@ def test_filetime_conversion():
     ticks = int((started + 11644473600) * 1e7)         # el mismo instante expresado como FILETIME
     assert abs(diagnostics._filetime_to_age(ticks, now) - 42.5) < 1e-3
     assert diagnostics._filetime_to_age(ticks, started - 10) == 0.0     # nunca negativo
+
+
+def test_onefile_vs_folder_detection(monkeypatch, tmp_path):
+    """En la versión en carpeta _MEIPASS cuelga de la carpeta del exe: no debe contarse como extracción."""
+    from app import diagnostics
+    exe_dir = tmp_path / "IntunePackager"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe_dir / "IntunePackager.exe"))
+    monkeypatch.setattr(sys, "_MEIPASS", str(exe_dir / "_internal"), raising=False)
+    assert diagnostics.is_onefile() is False
+    assert "extraccion_s" not in diagnostics.mark_start()
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "Temp" / "_MEI12345"), raising=False)
+    assert diagnostics.is_onefile() is True
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert diagnostics.is_onefile() is False

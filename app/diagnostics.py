@@ -44,16 +44,27 @@ def _filetime_age() -> float | None:
         return None
 
 
+def is_onefile() -> bool:
+    """True si es el .exe de un solo fichero (se descomprime en %TEMP%\\_MEI… en cada arranque).
+
+    En la versión en carpeta, _MEIPASS está dentro de la carpeta del programa (…\\_internal).
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not (getattr(sys, "frozen", False) and meipass):
+        return False
+    exe_dir = os.path.normcase(os.path.dirname(os.path.abspath(sys.executable)))
+    return not os.path.normcase(os.path.abspath(str(meipass))).startswith(exe_dir)
+
+
 def mark_start() -> dict:
     """Llamar lo antes posible. Devuelve los tiempos previos a que arrancara Python."""
     global _BASE_AGE
     info: dict = {}
     proc = _filetime_age()
     extract = None
-    meipass = getattr(sys, "_MEIPASS", None)
-    if getattr(sys, "frozen", False) and meipass:
+    if is_onefile():
         try:   # carpeta temporal donde el .exe de un solo fichero se descomprime en cada arranque
-            extract = max(0.0, time.time() - os.stat(meipass).st_ctime)
+            extract = max(0.0, time.time() - os.stat(sys._MEIPASS).st_ctime)  # type: ignore[attr-defined]
         except OSError:
             pass
     if extract is not None:
@@ -98,9 +109,7 @@ def environment_facts() -> dict:
     """Datos que explican fallos de WebView2 o arranques lentos. Solo lecturas del registro."""
     facts: dict = {"python": sys.version.split()[0], "frozen": bool(getattr(sys, "frozen", False)),
                    "exe": sys.executable, "pid": os.getpid()}
-    meipass = str(getattr(sys, "_MEIPASS", "") or "")
-    facts["modo"] = ("un solo .exe (se descomprime en cada arranque)" if meipass and
-                     os.path.normcase(meipass).startswith(os.path.normcase(os.environ.get("TEMP", "\0")))
+    facts["modo"] = ("un solo .exe (se descomprime en cada arranque)" if is_onefile()
                      else "carpeta" if getattr(sys, "frozen", False) else "python")
     if os.name != "nt":
         return facts
