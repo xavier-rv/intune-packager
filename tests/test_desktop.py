@@ -1,4 +1,5 @@
 """Modo escritorio: API nativa (con una ventana simulada), arranque y funcionamiento sin Internet."""
+import os
 import re
 import subprocess
 import sys
@@ -150,3 +151,60 @@ def test_free_port_skips_busy_port():
         busy = s.getsockname()[1]
         assert run.free_port("127.0.0.1", busy) != busy
     assert run.free_port("127.0.0.1", 0) > 0
+
+
+# ------------------------------------------------------------------ carpeta de datos de WebView2
+def test_storage_usable_and_fallback(tmp_path, monkeypatch):
+    import app.desktop as d
+    good = tmp_path / "webview"
+    assert d.storage_usable(good) and good.is_dir()
+    bad = tmp_path / "soy_un_fichero"
+    bad.write_text("x")
+    assert not d.storage_usable(bad)
+    monkeypatch.setattr(d, "acquire_single_instance", lambda *a: True)
+    monkeypatch.setattr(d, "kill_orphan_webviews", lambda s: 0)
+    chosen = d.prepare_storage(bad)
+    assert chosen != bad and chosen.name.startswith("IntunePackager-webview-")
+
+
+def test_second_instance_uses_own_folder(tmp_path, monkeypatch):
+    import app.desktop as d
+    monkeypatch.setattr(d, "acquire_single_instance", lambda *a: False)
+    chosen = d.prepare_storage(tmp_path / "webview")
+    assert chosen.name == f"IntunePackager-webview-{os.getpid()}"
+
+
+def test_orphans_are_cleaned_before_falling_back(tmp_path, monkeypatch):
+    import app.desktop as d
+    calls = {"usable": 0}
+
+    def usable(_):
+        calls["usable"] += 1
+        return calls["usable"] > 1          # bloqueada hasta cerrar los huérfanos
+    monkeypatch.setattr(d, "acquire_single_instance", lambda *a: True)
+    monkeypatch.setattr(d, "storage_usable", usable)
+    monkeypatch.setattr(d, "kill_orphan_webviews", lambda s: 2)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    assert d.prepare_storage(tmp_path / "webview") == tmp_path / "webview"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="mutex y bloqueos de Windows")
+def test_windows_mutex_and_locked_folder(tmp_path):
+    import ctypes
+
+    import app.desktop as d
+    name = f"Local\\IntunePackagerTest{os.getpid()}"
+    assert d.acquire_single_instance(name) is True
+    assert d.acquire_single_instance(name) is False          # segunda instancia
+    storage = tmp_path / "webview"
+    (storage / "EBWebView").mkdir(parents=True)
+    lock = storage / "EBWebView" / "lockfile"
+    lock.write_bytes(b"")
+    k32 = ctypes.windll.kernel32
+    k32.CreateFileW.restype = ctypes.c_void_p
+    h = k32.CreateFileW(str(lock), 0x40000000, 0, None, 3, 0x80, None)   # GENERIC_WRITE, sin compartir
+    try:
+        assert not d.storage_usable(storage)                  # como cuando WebView2 la tiene abierta
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(h))
+    assert d.storage_usable(storage)

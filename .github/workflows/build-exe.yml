@@ -64,6 +64,48 @@ jobs:
             'Modo ventana OK'
           } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
 
+      - name: Prueba de humo - carpeta de WebView2 bloqueada (error «No se ha podido crear el directorio de datos»)
+        shell: pwsh
+        run: |
+          $base = Join-Path $env:LOCALAPPDATA 'IntunePackager'
+          $log = Join-Path $base 'intune-packager.log'
+          $lockDir = Join-Path $base 'webview\EBWebView'
+          New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
+          Remove-Item $log -ErrorAction SilentlyContinue
+          # Bloqueo exclusivo, como un msedgewebview2.exe huérfano de una ejecución anterior
+          $fh = [IO.File]::Open((Join-Path $lockDir 'lockfile'), 'OpenOrCreate', 'ReadWrite', 'None')
+          $p = Start-Process dist\IntunePackager.exe -PassThru
+          try {
+            Start-Sleep 25
+            $text = Get-Content $log -Raw
+            $text
+            if ($p.HasExited) { throw 'El .exe se cerró' }
+            if ($text -notmatch 'Carpeta de WebView2 no utilizable') { throw 'No detectó la carpeta bloqueada' }
+            if ($text -notmatch 'Interfaz cargada en la ventana') { throw 'La ventana no cargó con la carpeta bloqueada' }
+            'Carpeta bloqueada: OK (usa carpeta temporal)'
+          } finally { $fh.Close(); if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+
+      - name: Prueba de humo - dos ventanas a la vez
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $a = Start-Process dist\IntunePackager.exe -PassThru
+          Start-Sleep 20
+          $b = Start-Process dist\IntunePackager.exe -PassThru
+          try {
+            Start-Sleep 25
+            $text = Get-Content $log -Raw
+            $text
+            if ($a.HasExited -or $b.HasExited) { throw 'Alguna instancia se cerró' }
+            $loaded = ([regex]::Matches($text, 'Interfaz cargada en la ventana')).Count
+            if ($loaded -lt 2) { throw "Solo cargaron $loaded ventanas" }
+            if ($text -notmatch 'carpeta temporal propia') { throw 'La segunda instancia no usó su propia carpeta' }
+            'Dos ventanas: OK'
+          } finally {
+            foreach ($x in $a, $b) { if (-not $x.HasExited) { Stop-Process -Id $x.Id -Force } }
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: IntunePackager

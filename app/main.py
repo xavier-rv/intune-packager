@@ -14,7 +14,7 @@ from .jobs import Job, JobError
 from .models import AppConfig
 
 STATIC = Path(__file__).resolve().parent / "static"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 app = FastAPI(title="Intune Packager", version=VERSION)
 
