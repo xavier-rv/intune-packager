@@ -44,7 +44,7 @@ jobs:
             $res = curl.exe -s -F "files=@tests/fixtures/sample.msi" http://127.0.0.1:8799/api/jobs | ConvertFrom-Json
             if ($res.summary.verdict -ne 'apto') { throw "Veredicto inesperado: $($res.summary.verdict)" }
             "Análisis OK: $($res.analysis.product_name) -> $($res.summary.verdict)"
-          } finally { taskkill /PID $p.Id /T /F | Out-Null }
+          } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
       - name: Prueba de humo del modo ventana
         shell: pwsh
@@ -62,7 +62,7 @@ jobs:
             if ($text -notmatch 'Interfaz cargada en la ventana') { throw 'La ventana no llegó a cargar la interfaz' }
             if ($text -match 'Error fatal|No se pudo abrir la ventana') { throw 'Error al abrir la ventana' }
             'Modo ventana OK'
-          } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null }
+          } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
       - name: Prueba de humo - reabrir tras un cierre brusco (procesos huérfanos bloqueando la carpeta)
         shell: pwsh
@@ -86,7 +86,7 @@ jobs:
             $loaded = ([regex]::Matches($text, 'Interfaz cargada en la ventana')).Count
             if ($loaded -lt 2) { throw 'La segunda apertura no cargó la ventana' }
             'Reapertura tras cierre brusco: OK'
-          } finally { taskkill /PID $b.Id /T /F 2>&1 | Out-Null }
+          } finally { taskkill /PID $b.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
       - name: Prueba de humo - carpeta de WebView2 bloqueada por otro programa
         shell: pwsh
@@ -109,12 +109,14 @@ jobs:
             if ($text -notmatch 'Carpeta de WebView2 no utilizable') { throw 'No detectó la carpeta bloqueada' }
             if ($text -notmatch 'Interfaz cargada en la ventana') { throw 'La ventana no cargó con la carpeta bloqueada' }
             'Carpeta bloqueada: OK (usa carpeta temporal)'
-          } finally { $fh.Close(); taskkill /PID $p.Id /T /F 2>&1 | Out-Null }
+          } finally { $fh.Close(); taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
       - name: Prueba de humo - dos ventanas a la vez
         shell: pwsh
         run: |
           $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
+          Get-Process IntunePackager, msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
           Remove-Item $log -ErrorAction SilentlyContinue
           $a = Start-Process dist\IntunePackager.exe -PassThru
           Start-Sleep 20
@@ -130,6 +132,7 @@ jobs:
             'Dos ventanas: OK'
           } finally {
             foreach ($x in $a, $b) { taskkill /PID $x.Id /T /F 2>&1 | Out-Null }
+            $global:LASTEXITCODE = 0
           }
 
       - uses: actions/upload-artifact@v4
