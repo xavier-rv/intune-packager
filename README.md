@@ -35,7 +35,9 @@ Descarga la **carpeta** `IntunePackager`, **descomprímela** (no la ejecutes des
 - Las descargas usan el diálogo «Guardar como» de Windows, y el botón «Abrir carpeta» muestra el paquete en el Explorador.
 - Los datos se guardan en `%LOCALAPPDATA%\IntunePackager\data`.
 - **Registro de diagnóstico:** `%LOCALAPPDATA%\IntunePackager\intune-packager.log`. Incluye los tiempos de cada fase del arranque y datos del entorno (proxy, versión de WebView2, políticas de Edge), útiles si algo va lento o falla.
-- Si la interfaz no carga en la ventana en 40 s, la app se abre sola en el navegador y lo anota en el registro.
+- Si la ventana tarda más de un minuto en cargar, la app **pregunta** si seguir esperando o abrir el navegador; nunca cambia por su cuenta.
+- En el navegador (`--browser` o por elección), la app sigue activa mientras la pestaña esté abierta y se cierra sola unos minutos después de cerrarla. Cerrar el mensaje informativo no la detiene.
+- Cada subida de ficheros queda registrada (tamaño, tiempo y cómo terminó), útil para diagnosticar cortes de conexión.
 - Opciones: `--browser` (abrir en el navegador) y `--server` (solo el servidor, para automatización).
 
 ### Cómo se genera `IntunePackager.exe`

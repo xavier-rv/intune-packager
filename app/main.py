@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import shutil
+import time
 from pathlib import Path
 
 from fastapi import Body, FastAPI, File, Form, Request, UploadFile
@@ -14,14 +16,74 @@ from .jobs import Job, JobError
 from .models import AppConfig
 
 STATIC = Path(__file__).resolve().parent / "static"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
+log = logging.getLogger("intune_packager")
 app = FastAPI(title="Intune Packager", version=VERSION)
+
+# Última señal de vida de la interfaz abierta en un navegador (se usa para cerrar la app al cerrar la pestaña)
+HEARTBEAT = {"last": None, "count": 0}
+
+
+class UploadLogger:
+    """Registra las subidas de ficheros: tamaño, tiempo y, sobre todo, cómo terminan.
+
+    Si el navegador muestra «error de red», este registro dice si el servidor vio cortarse la conexión
+    (algo entre el navegador y la app, p. ej. un antivirus o un proxy) o si fue un fallo del servidor.
+    """
+
+    def __init__(self, asgi):
+        self.asgi = asgi
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST" or not scope["path"].startswith("/api/jobs"):
+            return await self.asgi(scope, receive, send)
+        headers = dict(scope.get("headers") or [])
+        declared = int(headers.get(b"content-length", b"0") or 0)
+        started, received, status = time.perf_counter(), 0, None
+
+        async def counting_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+            elif message["type"] == "http.disconnect":
+                log.warning("Subida cortada por el cliente: %.1f de %.1f MB tras %.1f s (%s)",
+                            received / 1e6, declared / 1e6, time.perf_counter() - started, scope["path"])
+            return message
+
+        async def counting_send(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        if declared > 1_000_000:
+            log.info("Subida iniciada: %.1f MB (%s)", declared / 1e6, scope["path"])
+        try:
+            await self.asgi(scope, counting_receive, counting_send)
+        except Exception:
+            log.exception("Error del servidor durante la subida (%.1f MB recibidos)", received / 1e6)
+            raise
+        finally:
+            if declared > 1_000_000:
+                log.info("Subida terminada: %.1f MB en %.1f s, respuesta %s",
+                         received / 1e6, time.perf_counter() - started, status)
+
+
+app.add_middleware(UploadLogger)
 
 
 @app.exception_handler(JobError)
 async def _job_error(_: Request, exc: JobError):
     return JSONResponse({"detail": str(exc), **exc.payload}, status_code=exc.status)
+
+
+@app.post("/api/heartbeat")
+def heartbeat():
+    HEARTBEAT["last"] = time.monotonic()
+    HEARTBEAT["count"] += 1
+    return {"ok": True}
 
 
 @app.get("/api/system")

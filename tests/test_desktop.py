@@ -119,23 +119,28 @@ def test_fonts_are_served(client):
 
 def test_server_mode_starts(tmp_path):
     import os
+    import socket
+    with socket.socket() as sk:                    # puerto libre distinto en cada ejecución
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
     # Heredar el entorno: en Windows, sin SYSTEMROOT los sockets fallan (WinError 10106)
     env = {**os.environ, "INTUNE_PACKAGER_DATA": str(tmp_path / "data"), "LOCALAPPDATA": str(tmp_path / "home")}
-    p = subprocess.Popen([sys.executable, str(ROOT / "run.py"), "--server", "--port", "8899"],
+    p = subprocess.Popen([sys.executable, str(ROOT / "run.py"), "--server", "--port", str(port)],
                          cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         for _ in range(100):
             try:
-                r = httpx.get("http://127.0.0.1:8899/api/system", timeout=1)
+                r = httpx.get(f"http://127.0.0.1:{port}/api/system", timeout=1)
                 break
             except httpx.HTTPError:
                 time.sleep(0.1)
         else:
             pytest.fail("el servidor no arrancó: " + (p.stdout.read() if p.poll() is not None else ""))
         assert r.json()["version"]
-        assert "Intune Packager" in httpx.get("http://127.0.0.1:8899/").text
-        log = (tmp_path / "home" / "IntunePackager" / "intune-packager.log").read_text()
-        assert "Servidor interno en http://127.0.0.1:8899" in log
+        assert "Intune Packager" in httpx.get(f"http://127.0.0.1:{port}/").text
+        log = (tmp_path / "home" / "IntunePackager" / "intune-packager.log").read_text(encoding="utf-8")
+        assert f"Servidor interno en http://127.0.0.1:{port}" in log
+        assert "[tiempo] Servidor interno listo" in log and "[entorno] python" in log
     finally:
         p.terminate()
         p.wait(10)
@@ -176,8 +181,8 @@ def test_cleanup_only_removes_our_old_folders(tmp_path, monkeypatch):
     assert not old.exists() and fresh.exists() and foreign.exists()   # lo ajeno y lo reciente no se toca
 
 
-def test_window_falls_back_when_interface_never_loads(monkeypatch):
-    """Simula WebView2 roto: la interfaz no carga → se devuelve False para abrir el navegador."""
+def test_window_goes_to_browser_only_if_user_chooses(monkeypatch):
+    """WebView2 roto: la app PREGUNTA; solo si el usuario elige el navegador se devuelve False."""
     import threading
 
     import app.desktop as d
@@ -203,7 +208,8 @@ def test_window_falls_back_when_interface_never_loads(monkeypatch):
     fake = types.SimpleNamespace(settings=settings, create_window=lambda *a, **k: win,
                                  start=lambda **k: win.destroyed.wait(10))
     monkeypatch.setitem(sys.modules, "webview", fake)
-    assert d.run_window("http://127.0.0.1:1/", load_timeout=0.3) is False
+    answers = iter([False])                       # el usuario responde «No» (abrir el navegador)
+    assert d.run_window("http://127.0.0.1:1/", ask_after=0.2, ask=lambda: next(answers)) is False
     assert win.destroyed.is_set()
 
 
@@ -238,7 +244,9 @@ def test_window_ok_when_interface_loads(monkeypatch):
 
     fake = types.SimpleNamespace(settings={}, create_window=lambda *a, **k: win, start=start)
     monkeypatch.setitem(sys.modules, "webview", fake)
-    assert d.run_window("http://127.0.0.1:1/", load_timeout=5) is True
+    asked = []
+    assert d.run_window("http://127.0.0.1:1/", ask_after=5, ask=lambda: asked.append(1) or False) is True
+    assert not asked                               # cargó a tiempo: no se pregunta nada
 
 
 def test_diagnostics_do_not_crash_and_report_phases(caplog):
@@ -305,3 +313,124 @@ def test_onefile_vs_folder_detection(monkeypatch, tmp_path):
     assert diagnostics.is_onefile() is True
     monkeypatch.setattr(sys, "frozen", False, raising=False)
     assert diagnostics.is_onefile() is False
+
+
+def _fake_webview(monkeypatch, win, start):
+    import app.desktop  # noqa: F401
+    fake = types.SimpleNamespace(settings={}, create_window=lambda *a, **k: win, start=start)
+    monkeypatch.setitem(sys.modules, "webview", fake)
+
+
+class _Events:
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, fn):
+        self.handlers.append(fn)
+        return self
+
+
+class _Win:
+    def __init__(self):
+        import threading
+        self.events = types.SimpleNamespace(loaded=_Events(), closed=_Events())
+        self.destroyed = threading.Event()
+
+    def destroy(self):
+        self.destroyed.set()
+        for fn in self.events.closed.handlers:
+            fn()
+
+
+def test_slow_window_keeps_waiting_and_never_switches_by_itself(monkeypatch):
+    """Equipo lento: pregunta varias veces, el usuario dice «seguir esperando» y al final la ventana carga."""
+    import threading
+
+    import app.desktop as d
+    win = _Win()
+    questions = []
+
+    def start(**kwargs):
+        threading.Event().wait(1.0)                # la ventana tarda mucho en cargar...
+        for fn in win.events.loaded.handlers:
+            fn()                                   # ...pero acaba cargando
+        threading.Event().wait(0.2)
+
+    _fake_webview(monkeypatch, win, start)
+
+    def ask():
+        questions.append(1)
+        return True                                # «Sí, seguir esperando»
+
+    assert d.run_window("http://127.0.0.1:1/", ask_after=0.2, ask_every=0.2, ask=ask) is True
+    assert len(questions) >= 2 and not win.destroyed.is_set()
+
+
+def test_answer_is_ignored_if_window_loaded_while_dialog_was_open(monkeypatch):
+    import threading
+
+    import app.desktop as d
+    win = _Win()
+    done = threading.Event()
+
+    def start(**kwargs):
+        done.wait(5)
+
+    _fake_webview(monkeypatch, win, start)
+
+    def ask():
+        for fn in win.events.loaded.handlers:
+            fn()                                   # la ventana carga mientras el mensaje sigue abierto
+        threading.Timer(0.2, done.set).start()
+        return False                               # el usuario pulsa «No» tarde
+
+    assert d.run_window("http://127.0.0.1:1/", ask_after=0.1, ask=ask) is True
+    assert not win.destroyed.is_set()
+
+
+def test_heartbeat_and_idle_shutdown_logic():
+    """El servidor solo se apaga cuando la pestaña lleva un rato sin dar señales de vida."""
+    sys.path.insert(0, str(ROOT))
+    import run
+
+    class T:
+        def is_alive(self):
+            return True
+
+    clock = {"t": 0.0}
+    hb = {"last": None}
+
+    def now():
+        return clock["t"]
+
+    def sleep(_):
+        clock["t"] += 1
+        if 20 <= clock["t"] <= 100 and clock["t"] % 10 == 0:
+            hb["last"] = now()                     # la pestaña abierta da señales de vida cada 10 s hasta t=100
+    why = run.serve_until_idle(T(), hb, now=now, sleep=sleep, idle_after_close=60, never_opened=500)
+    assert why == "pestaña cerrada"
+    assert 160 <= clock["t"] <= 162                # se cierra 60 s después de la última señal, no antes
+
+    clock["t"], hb["last"] = 0.0, None
+    assert run.serve_until_idle(T(), hb, now=now, sleep=lambda _: clock.__setitem__("t", clock["t"] + 1),
+                                idle_after_close=60, never_opened=50) == "sin pestaña"
+
+    class Dead:
+        def is_alive(self):
+            return False
+    assert run.serve_until_idle(Dead(), {"last": None}) == "servidor detenido"
+
+
+def test_closing_the_info_message_does_not_stop_the_server():
+    """Regresión: cerrar el mensaje del navegador apagaba el servidor y la subida daba «error de red»."""
+    src = (ROOT / "run.py").read_text(encoding="utf-8")
+    body = src[src.index("def browser_fallback"):src.index('if __name__ == "__main__"')]
+    assert "target=desktop.message_box" in body and "threading.Thread" in body    # no bloquea el hilo principal
+    assert "should_exit" not in body
+
+
+def test_heartbeat_endpoint(client):
+    import app.main as m
+    before = m.HEARTBEAT["count"]
+    assert client.post("/api/heartbeat").json() == {"ok": True}
+    assert m.HEARTBEAT["count"] == before + 1 and m.HEARTBEAT["last"] is not None

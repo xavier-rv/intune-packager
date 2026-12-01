@@ -92,7 +92,7 @@ def main() -> None:
     args = ap.parse_args()
 
     setup_logging()
-    log.info("Intune Packager %s (frozen=%s, python=%s)", "1.3.0", FROZEN, sys.version.split()[0])
+    log.info("Intune Packager %s (frozen=%s, python=%s)", "1.3.1", FROZEN, sys.version.split()[0])
     log.info("[tiempo] Python arrancó %.1f s después de lanzar el programa %s", diagnostics.since_start(), STARTUP)
     diagnostics.log_environment()
     port = free_port(args.host, args.port or (8765 if args.browser or args.server else 0))
@@ -118,31 +118,54 @@ def main() -> None:
         except Exception:
             log.exception("No se pudo abrir la ventana; se usa el navegador")
         if not shown:
-            browser_fallback(url, desktop)
+            browser_fallback(url, desktop, thread, "(la ventana no pudo abrirse o se eligió el navegador)")
     else:
-        browser_fallback(url, desktop)
+        browser_fallback(url, desktop, thread, "(modo --browser)")
 
     server.should_exit = True
     thread.join(timeout=5)
     log.info("Cerrado")
 
 
-def browser_fallback(url: str, desktop) -> None:
+IDLE_AFTER_CLOSE = 180     # s sin señales de vida de la pestaña antes de cerrar la app (los navegadores
+                           # ralentizan los temporizadores de las pestañas en segundo plano)
+IDLE_NEVER_OPENED = 900    # s esperando la primera señal de vida (por si el navegador tarda en abrir)
+
+
+def serve_until_idle(thread, heartbeat: dict, *, now=time.monotonic, sleep=time.sleep,
+                     idle_after_close: float = IDLE_AFTER_CLOSE, never_opened: float = IDLE_NEVER_OPENED) -> str:
+    """Mantiene la app viva mientras haya una pestaña abierta; devuelve por qué terminó."""
+    started = now()
+    while thread.is_alive():
+        last = heartbeat.get("last")
+        if last is None and now() - started > never_opened:
+            return "sin pestaña"
+        if last is not None and now() - last > idle_after_close:
+            return "pestaña cerrada"
+        sleep(1)
+    return "servidor detenido"
+
+
+def browser_fallback(url: str, desktop, thread, reason: str = "") -> None:
+    """Abre la interfaz en el navegador. La app sigue activa mientras la pestaña esté abierta:
+    cerrar el mensaje informativo NO la detiene (antes sí, y la página se quedaba sin servidor)."""
+    from app.main import HEARTBEAT
+    log.info("Abriendo en el navegador: %s %s", url, reason)
     webbrowser.open(url)
     if FROZEN and os.name == "nt":
-        desktop.message_box(
+        threading.Thread(target=desktop.message_box, daemon=True, name="aviso-navegador", args=(
             "Intune Packager",
             "Intune Packager se ha abierto en el navegador:\n\n" + url +
-            "\n\n(No se pudo mostrar en ventana propia: WebView2 no está disponible o no se pudo iniciar. "
-            f"El motivo está en {LOG_FILE})\n\n"
-            "Pulsa Aceptar para cerrar la aplicación.")
+            "\n\nPuedes cerrar este mensaje: la aplicación sigue funcionando mientras la pestaña esté abierta "
+            "y se cierra sola unos minutos después de cerrarla.\n\n"
+            f"(No se pudo mostrar en ventana propia. Detalles: {LOG_FILE})",)).start()
     else:
         print(f"Intune Packager abierto en {url}  (Ctrl+C para salir)", flush=True)
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
+    try:
+        why = serve_until_idle(thread, HEARTBEAT)
+        log.info("Fin del servicio en el navegador: %s", why)
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

@@ -359,3 +359,32 @@ def test_real_install_test_card(page, fixtures, tmp_path):
     body = page.inner_text("#testBody")
     assert "Falló: Instalación" in body and "setup.exe (PID 42)" in body and "no terminó en 35 min" in body
     assert "como SYSTEM" in page.inner_text("#testMeta") and "límite 35 min" in page.inner_text("#testMeta")
+
+
+def test_upload_network_failure_explains_what_happened(page, fixtures):
+    """Subida cortada con la app viva: el mensaje apunta a antivirus/proxy/VPN y al registro."""
+    page.route("**/api/jobs", lambda route: route.abort("connectionreset") if route.request.method == "POST" else route.continue_())
+    page.set_input_files("#fileInput", str(fixtures / "sample.msi"))
+    page.wait_for_selector(".toast.error")
+    msg = page.inner_text(".toast.error")
+    assert "sigue activa" in msg and "antivirus" in msg and "intune-packager.log" in msg
+    assert "Error de red durante la subida" not in msg
+
+
+def test_upload_when_app_is_gone_says_so(page, fixtures):
+    page.route("**/api/**", lambda route: route.abort("connectionrefused"))
+    page.set_input_files("#fileInput", str(fixtures / "sample.msi"))
+    page.wait_for_selector(".toast.error")
+    assert "se cerró" in page.inner_text(".toast.error") and "vuelve a abrirla" in page.inner_text(".toast.error")
+
+
+def test_page_sends_heartbeats(page, server):
+    import time
+
+    import httpx
+    seen = []
+    page.on("request", lambda r: "/api/heartbeat" in r.url and seen.append(time.time()))
+    page.reload()
+    page.wait_for_timeout(6500)
+    assert len(seen) >= 2, "la página debe enviar señales de vida cada pocos segundos"
+    assert httpx.post(server + "/api/heartbeat").json() == {"ok": True}

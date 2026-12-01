@@ -11,19 +11,29 @@
   const human = (n) => { if (n == null) return "—"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; };
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
-  function toast(msg, kind = "") {
+  function toast(msg, kind = "", ms = 4200) {
     const el = document.createElement("div");
     el.className = "toast " + kind;
     el.textContent = msg;
     $("#toasts").appendChild(el);
-    setTimeout(() => { el.style.transition = "opacity .3s"; el.style.opacity = 0; setTimeout(() => el.remove(), 300); }, 4200);
+    setTimeout(() => { el.style.transition = "opacity .3s"; el.style.opacity = 0; setTimeout(() => el.remove(), 300); }, ms);
   }
+
+  const LOST_CONNECTION = "Se perdió la conexión con la aplicación local: ha dejado de responder o se cerró. " +
+    "Ciérrala del todo, vuelve a abrirla y repite la operación.";
+
+  // Señal de vida: si la interfaz está en un navegador, la app se cierra sola cuando se cierra la pestaña
+  const beat = () => fetch("/api/heartbeat", { method: "POST", keepalive: true }).catch(() => {});
+  beat();
+  setInterval(beat, 5000);
 
   async function api(path, opts = {}) {
     const init = { method: opts.method || (opts.body ? "POST" : "GET"), headers: {} };
     if (opts.body instanceof FormData) init.body = opts.body;
     else if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers["Content-Type"] = "application/json"; }
-    const r = await fetch(path, init);
+    let r;
+    try { r = await fetch(path, init); }
+    catch { throw new Error(LOST_CONNECTION); }
     let data = null;
     try { data = await r.json(); } catch { /* sin cuerpo */ }
     if (!r.ok) {
@@ -142,7 +152,7 @@
         let d = null; try { d = JSON.parse(x.responseText); } catch { /* */ }
         if (x.status >= 200 && x.status < 300) resolve(d); else reject(new Error(formatDetail(d?.detail) || `Error ${x.status}`));
       };
-      x.onerror = () => reject(new Error("Error de red durante la subida"));
+      x.onerror = () => reject(Object.assign(new Error("Error de red durante la subida"), { network: true }));
       x.send(form);
     });
   }
@@ -170,7 +180,16 @@
       state.maxStep = 2;
       goto(2, { force: true });
     } catch (err) {
-      toast(err.message, "error");
+      let msg = err.message;
+      if (err.network) {
+        let alive = true;
+        try { await fetch("/api/system", { cache: "no-store" }); } catch { alive = false; }
+        msg = alive
+          ? "La subida se interrumpió aunque la aplicación sigue activa: algo entre el navegador y la aplicación " +
+            "(antivirus, proxy o VPN) ha cortado la conexión local. Detalles en %LOCALAPPDATA%\\IntunePackager\\intune-packager.log"
+          : LOST_CONNECTION;
+      }
+      toast(msg, "error", 15000);
       $("#uploadProgress").classList.add("hidden");
     }
   }

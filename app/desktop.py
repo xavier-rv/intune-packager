@@ -95,7 +95,6 @@ def webview_available() -> bool:
 
 
 # ---------------------------------------------------------------------- ventana
-WINDOW_LOAD_TIMEOUT = 40      # s para que la interfaz cargue en la ventana antes de pasar al navegador
 STORAGE_PREFIX = "IntunePackager-wv-"
 
 
@@ -132,11 +131,17 @@ def cleanup_stale_storage(max_age_hours: float = 12) -> int:
     return removed
 
 
-def run_window(url: str, load_timeout: float = WINDOW_LOAD_TIMEOUT) -> bool:
+WINDOW_ASK_AFTER = 60         # s sin que cargue la interfaz antes de PREGUNTAR (nunca se cambia solo)
+WINDOW_ASK_EVERY = 120        # s entre preguntas si el usuario decide seguir esperando
+
+
+def run_window(url: str, ask_after: float = WINDOW_ASK_AFTER, ask_every: float = WINDOW_ASK_EVERY,
+               ask=None) -> bool:
     """Muestra la ventana y bloquea hasta que se cierra.
 
-    Devuelve False si la interfaz no llegó a cargar (WebView2 roto o bloqueado): el llamador debe
-    abrir el navegador en su lugar.
+    Si la interfaz tarda en cargar, PREGUNTA al usuario si quiere seguir esperando o abrir el navegador
+    (nunca cambia por su cuenta: en equipos lentos la ventana puede tardar más de un minuto).
+    Devuelve False solo si el usuario eligió el navegador.
     """
     import threading
 
@@ -144,6 +149,7 @@ def run_window(url: str, load_timeout: float = WINDOW_LOAD_TIMEOUT) -> bool:
 
     from . import diagnostics
 
+    ask = ask or ask_keep_waiting
     webview.settings["ALLOW_DOWNLOADS"] = True          # por si algún enlace descarga directamente
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
     api = DesktopApi()
@@ -153,7 +159,8 @@ def run_window(url: str, load_timeout: float = WINDOW_LOAD_TIMEOUT) -> bool:
     )
     api._bind(window)
     loaded = threading.Event()
-    gave_up = threading.Event()
+    closed = threading.Event()
+    wants_browser = threading.Event()
 
     def on_loaded(*_):
         if not loaded.is_set():
@@ -161,18 +168,27 @@ def run_window(url: str, load_timeout: float = WINDOW_LOAD_TIMEOUT) -> bool:
         loaded.set()
 
     window.events.loaded += on_loaded
-    window.events.closed += lambda *a: log.info("Ventana cerrada")
+    window.events.closed += lambda *a: (closed.set(), log.info("Ventana cerrada"))
 
     def watchdog():
-        if loaded.wait(load_timeout):
-            return
-        log.error("La interfaz no cargó en %s s dentro de la ventana (¿WebView2 bloqueado o sin permisos?): "
-                  "se abre en el navegador", load_timeout)
-        gave_up.set()
-        try:
-            window.destroy()
-        except Exception:
-            log.exception("No se pudo cerrar la ventana")
+        wait = ask_after
+        while not loaded.wait(wait):
+            if closed.is_set():
+                return
+            log.warning("La interfaz lleva %.0f s sin cargar en la ventana (%.1f s desde el inicio)",
+                        wait, diagnostics.since_start())
+            keep_waiting = ask()
+            if loaded.is_set() or closed.is_set():
+                return                        # cargó mientras el mensaje estaba abierto: se ignora la respuesta
+            if not keep_waiting:
+                log.warning("El usuario eligió abrir el navegador")
+                wants_browser.set()
+                try:
+                    window.destroy()
+                except Exception:
+                    log.exception("No se pudo cerrar la ventana")
+                return
+            wait = ask_every
 
     threading.Thread(target=watchdog, name="window-watchdog", daemon=True).start()
     storage = new_storage_dir()
@@ -184,7 +200,25 @@ def run_window(url: str, load_timeout: float = WINDOW_LOAD_TIMEOUT) -> bool:
         "global.ok": "Aceptar", "global.cancel": "Cancelar",
         "global.saveFile": "Guardar archivo", "windows.fileFilter.allFiles": "Todos los archivos",
     })
-    return not gave_up.is_set()
+    return not wants_browser.is_set()
+
+
+def ask_keep_waiting() -> bool:
+    """True = seguir esperando la ventana; False = abrir en el navegador."""
+    return message_box_yesno(
+        "Intune Packager",
+        "La ventana está tardando más de lo normal en abrir.\n\n"
+        "Sí = seguir esperando (recomendado: en equipos con antivirus o VPN puede tardar un poco)\n"
+        "No = abrir en el navegador")
+
+
+def message_box_yesno(title: str, text: str) -> bool:
+    """Mensaje nativo Sí/No. Devuelve True si se pulsa Sí. Fuera de Windows devuelve True."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    flags = 0x24  # MB_YESNO | MB_ICONQUESTION
+    return ctypes.windll.user32.MessageBoxW(None, text, title, flags) == 6  # type: ignore[attr-defined]
 
 
 def message_box(title: str, text: str, error: bool = False) -> None:

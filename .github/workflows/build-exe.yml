@@ -51,6 +51,23 @@ jobs:
             "Análisis OK: $($res.analysis.product_name) -> $($res.summary.verdict)"
           } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
+      - name: Subida de un fichero grande desde Microsoft Edge real al .exe empaquetado
+        shell: pwsh
+        run: |
+          python -m pip install playwright
+          $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
+          Get-Process IntunePackager, msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process dist-dir\IntunePackager\IntunePackager.exe -ArgumentList '--server','--port','8802' -PassThru
+          try {
+            for ($i = 0; $i -lt 30; $i++) { Start-Sleep 1; try { Invoke-RestMethod http://127.0.0.1:8802/api/system | Out-Null; break } catch { } }
+            python tests/e2e_edge_upload.py http://127.0.0.1:8802 600
+            if ($LASTEXITCODE -ne 0) { throw 'La subida desde Edge falló' }
+            Get-Content $log | Where-Object { $_ -match 'Subida' } | Write-Host
+            if ((Get-Content $log -Raw) -notmatch 'Subida terminada: .* respuesta 200') { throw 'El servidor no registró la subida completa' }
+          } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
+
       - name: Medir el arranque (carpeta frente a un solo .exe, en frío y en caliente)
         shell: pwsh
         run: |
