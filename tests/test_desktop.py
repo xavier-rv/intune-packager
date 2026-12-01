@@ -154,57 +154,107 @@ def test_free_port_skips_busy_port():
 
 
 # ------------------------------------------------------------------ carpeta de datos de WebView2
-def test_storage_usable_and_fallback(tmp_path, monkeypatch):
+def test_storage_dir_is_unique_per_run():
     import app.desktop as d
-    good = tmp_path / "webview"
-    assert d.storage_usable(good) and good.is_dir()
-    bad = tmp_path / "soy_un_fichero"
-    bad.write_text("x")
-    assert not d.storage_usable(bad)
-    monkeypatch.setattr(d, "acquire_single_instance", lambda *a: True)
-    monkeypatch.setattr(d, "kill_orphan_webviews", lambda s: 0)
-    chosen = d.prepare_storage(bad)
-    assert chosen != bad and chosen.name.startswith("IntunePackager-webview-")
+    a, b = d.new_storage_dir(), d.new_storage_dir()
+    assert a != b and a.name.startswith(d.STORAGE_PREFIX) and a.parent == b.parent
 
 
-def test_second_instance_uses_own_folder(tmp_path, monkeypatch):
+def test_cleanup_only_removes_our_old_folders(tmp_path, monkeypatch):
     import app.desktop as d
-    monkeypatch.setattr(d, "acquire_single_instance", lambda *a: False)
-    chosen = d.prepare_storage(tmp_path / "webview")
-    assert chosen.name == f"IntunePackager-webview-{os.getpid()}"
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    old = tmp_path / f"{d.STORAGE_PREFIX}1-aaaa"
+    fresh = tmp_path / f"{d.STORAGE_PREFIX}2-bbbb"
+    foreign = tmp_path / "otra-app-vieja"
+    for p in (old, fresh, foreign):
+        p.mkdir()
+        (p / "x.txt").write_text("x")
+    long_ago = time.time() - 48 * 3600
+    for p in (old, foreign):
+        os.utime(p, (long_ago, long_ago))
+    assert d.cleanup_stale_storage(max_age_hours=12) == 1
+    assert not old.exists() and fresh.exists() and foreign.exists()   # lo ajeno y lo reciente no se toca
 
 
-def test_orphans_are_cleaned_before_falling_back(tmp_path, monkeypatch):
-    import app.desktop as d
-    calls = {"usable": 0}
-
-    def usable(_):
-        calls["usable"] += 1
-        return calls["usable"] > 1          # bloqueada hasta cerrar los huérfanos
-    monkeypatch.setattr(d, "acquire_single_instance", lambda *a: True)
-    monkeypatch.setattr(d, "storage_usable", usable)
-    monkeypatch.setattr(d, "kill_orphan_webviews", lambda s: 2)
-    monkeypatch.setattr("time.sleep", lambda s: None)
-    assert d.prepare_storage(tmp_path / "webview") == tmp_path / "webview"
-
-
-@pytest.mark.skipif(os.name != "nt", reason="mutex y bloqueos de Windows")
-def test_windows_mutex_and_locked_folder(tmp_path):
-    import ctypes
+def test_window_falls_back_when_interface_never_loads(monkeypatch):
+    """Simula WebView2 roto: la interfaz no carga → se devuelve False para abrir el navegador."""
+    import threading
 
     import app.desktop as d
-    name = f"Local\\IntunePackagerTest{os.getpid()}"
-    assert d.acquire_single_instance(name) is True
-    assert d.acquire_single_instance(name) is False          # segunda instancia
-    storage = tmp_path / "webview"
-    (storage / "EBWebView").mkdir(parents=True)
-    lock = storage / "EBWebView" / "lockfile"
-    lock.write_bytes(b"")
-    k32 = ctypes.windll.kernel32
-    k32.CreateFileW.restype = ctypes.c_void_p
-    h = k32.CreateFileW(str(lock), 0x40000000, 0, None, 3, 0x80, None)   # GENERIC_WRITE, sin compartir
-    try:
-        assert not d.storage_usable(storage)                  # como cuando WebView2 la tiene abierta
-    finally:
-        k32.CloseHandle(ctypes.c_void_p(h))
-    assert d.storage_usable(storage)
+
+    class Events:
+        def __init__(self):
+            self.handlers = []
+
+        def __iadd__(self, fn):
+            self.handlers.append(fn)
+            return self
+
+    class FakeWindow:
+        def __init__(self):
+            self.events = types.SimpleNamespace(loaded=Events(), closed=Events())
+            self.destroyed = threading.Event()
+
+        def destroy(self):
+            self.destroyed.set()
+
+    win = FakeWindow()
+    settings = {}
+    fake = types.SimpleNamespace(settings=settings, create_window=lambda *a, **k: win,
+                                 start=lambda **k: win.destroyed.wait(10))
+    monkeypatch.setitem(sys.modules, "webview", fake)
+    assert d.run_window("http://127.0.0.1:1/", load_timeout=0.3) is False
+    assert win.destroyed.is_set()
+
+
+def test_window_ok_when_interface_loads(monkeypatch):
+    import threading
+
+    import app.desktop as d
+
+    class Events:
+        def __init__(self):
+            self.handlers = []
+
+        def __iadd__(self, fn):
+            self.handlers.append(fn)
+            return self
+
+    class FakeWindow:
+        def __init__(self):
+            self.events = types.SimpleNamespace(loaded=Events(), closed=Events())
+
+        def destroy(self):
+            raise AssertionError("no debe cerrarse si cargó")
+
+    win = FakeWindow()
+
+    def start(**kwargs):
+        assert kwargs["private_mode"] is True and kwargs["storage_path"].startswith(
+            str(__import__("tempfile").gettempdir()))
+        for fn in win.events.loaded.handlers:
+            fn()
+        threading.Event().wait(0.3)          # la ventana sigue abierta un rato
+
+    fake = types.SimpleNamespace(settings={}, create_window=lambda *a, **k: win, start=start)
+    monkeypatch.setitem(sys.modules, "webview", fake)
+    assert d.run_window("http://127.0.0.1:1/", load_timeout=5) is True
+
+
+def test_diagnostics_do_not_crash_and_report_phases(caplog):
+    import logging
+
+    from app import diagnostics
+    with caplog.at_level(logging.INFO, logger="intune_packager"):
+        diagnostics.mark_start()
+        diagnostics.phase("prueba")
+        diagnostics.log_environment()
+    assert "[tiempo] prueba:" in caplog.text and "[entorno] python" in caplog.text
+    assert diagnostics.since_start() >= 0
+
+
+def test_settings_roundtrip(client):
+    assert client.get("/api/settings").json() == {}
+    assert client.put("/api/settings", json={"theme": "light", "otra": "cosa"}).json() == {"theme": "light"}
+    assert client.get("/api/settings").json() == {"theme": "light"}
+    assert client.put("/api/settings", json={"theme": "rojo"}).json() == {"theme": "light"}   # valor inválido ignorado

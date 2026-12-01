@@ -14,7 +14,7 @@ from .jobs import Job, JobError
 from .models import AppConfig
 
 STATIC = Path(__file__).resolve().parent / "static"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 app = FastAPI(title="Intune Packager", version=VERSION)
 
@@ -34,6 +34,37 @@ def system():
                                             "System32", "WindowsSandbox.exe").exists(),
         "free_disk": shutil.disk_usage(Path(__file__).resolve().parent).free,
     }
+
+
+SETTINGS_KEYS = {"theme": {"dark", "light"}}
+
+
+def _settings_path() -> Path:
+    from . import jobs
+    return jobs.DATA_DIR / "settings.json"
+
+
+@app.get("/api/settings")
+def get_settings():
+    import json
+    try:
+        return json.loads(_settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+@app.put("/api/settings")
+def put_settings(body: dict = Body(...)):
+    """Preferencias de la interfaz (la ventana de escritorio no conserva localStorage entre ejecuciones)."""
+    import json
+    current = get_settings()
+    for key, allowed in SETTINGS_KEYS.items():
+        if key in body and body[key] in allowed:
+            current[key] = body[key]
+    path = _settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(current), encoding="utf-8")
+    return current
 
 
 @app.get("/api/jobs")

@@ -47,7 +47,10 @@
     const t = document.documentElement.dataset.theme === "light" ? "dark" : "light";
     document.documentElement.dataset.theme = t;
     try { localStorage.setItem("ip-theme", t); } catch { /* ignore */ }
+    api("/api/settings", { method: "PUT", body: { theme: t } }).catch(() => {});
   };
+  // La ventana de escritorio no conserva localStorage: el tema se guarda también en el servidor
+  api("/api/settings").then((st) => { if (st.theme) document.documentElement.dataset.theme = st.theme; }).catch(() => {});
 
   /* ------------------------------------------------------------ sistema */
   api("/api/system").then((s) => {

@@ -29,15 +29,17 @@ Aplicación web local que coge **cualquier instalador** y deja preparado todo lo
 ## Arranque
 
 ### Con el ejecutable (recomendado)
-Haz doble clic en **`IntunePackager.exe`**: se abre como **aplicación de escritorio**, en su propia ventana (motor Microsoft Edge WebView2, incluido en Windows 10/11). No necesita Python, ni instalación, ni navegador, ni Internet: funciona igual con VPN o proxy.
+Descarga la **carpeta** `IntunePackager`, **descomprímela** (no la ejecutes desde dentro del ZIP) y haz doble clic en **`IntunePackager.exe`**. Se abre como **aplicación de escritorio**, en su propia ventana (motor Microsoft Edge WebView2, incluido en Windows 10/11). No necesita Python, ni instalación, ni navegador, ni Internet: funciona igual con VPN o proxy.
 
+- La versión en **carpeta** arranca rápido. También hay una de **un solo `.exe`**, más cómoda de copiar pero más lenta al abrir, porque se descomprime en `%TEMP%` en cada ejecución y el antivirus la revisa entera cada vez.
 - Las descargas usan el diálogo «Guardar como» de Windows, y el botón «Abrir carpeta» muestra el paquete en el Explorador.
 - Los datos se guardan en `%LOCALAPPDATA%\IntunePackager\data`.
-- Si algo falla, el registro de diagnóstico está en `%LOCALAPPDATA%\IntunePackager\intune-packager.log`.
+- **Registro de diagnóstico:** `%LOCALAPPDATA%\IntunePackager\intune-packager.log`. Incluye los tiempos de cada fase del arranque y datos del entorno (proxy, versión de WebView2, políticas de Edge), útiles si algo va lento o falla.
+- Si la interfaz no carga en la ventana en 40 s, la app se abre sola en el navegador y lo anota en el registro.
 - Opciones: `--browser` (abrir en el navegador) y `--server` (solo el servidor, para automatización).
 
 ### Cómo se genera `IntunePackager.exe`
-- **En cualquier Windows con Python 3.10 o superior:** doble clic en `build_exe.bat`. El resultado queda en `dist\IntunePackager.exe` y se puede copiar a cualquier otro equipo, que ya no necesitará Python.
+- **En cualquier Windows con Python 3.10 o superior:** doble clic en `build_exe.bat`. Genera la carpeta `dist\IntunePackager\` (arranque rápido) y `dist-one\IntunePackager.exe` (un solo fichero); se pueden copiar a cualquier otro equipo, que ya no necesitará Python.
 - **Automáticamente en GitHub:** el workflow `.github/workflows/build-exe.yml` lo compila en Windows en cada push. Antes pasa todas las pruebas (incluida la sintaxis PowerShell real) y una prueba de humo del propio `.exe`. El resultado se descarga como artefacto, o como release si creas una etiqueta `v*`.
 
 ### Sin compilar

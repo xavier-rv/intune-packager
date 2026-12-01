@@ -94,95 +94,55 @@ def webview_available() -> bool:
         return False
 
 
-# ---------------------------------------------------------------------- carpeta de datos de WebView2
-_MUTEX_HANDLE = None  # se mantiene vivo mientras dure el proceso
+# ---------------------------------------------------------------------- ventana
+WINDOW_LOAD_TIMEOUT = 40      # s para que la interfaz cargue en la ventana antes de pasar al navegador
+STORAGE_PREFIX = "IntunePackager-wv-"
 
 
-def acquire_single_instance(name: str = "Local\\IntunePackagerWebView") -> bool:
-    """True si somos la única instancia (dueña de la carpeta de datos persistente)."""
-    global _MUTEX_HANDLE
-    if os.name != "nt":
-        return True
-    import ctypes
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-    kernel32.CreateMutexW.restype = ctypes.c_void_p
-    handle = kernel32.CreateMutexW(None, False, name)
-    already = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
-    if handle and not already:
-        _MUTEX_HANDLE = handle
-        return True
-    if handle:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
-    return False
+def new_storage_dir() -> Path:
+    """Carpeta de datos de WebView2 NUEVA en cada arranque.
 
-
-def kill_orphan_webviews(storage: Path) -> int:
-    """Cierra procesos msedgewebview2 que siguen usando NUESTRA carpeta tras un cierre anómalo."""
-    if os.name != "nt":
-        return 0
-    folder = str(storage.resolve()).lower()
-    script = ("Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | "
-              "ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }")
-    try:
-        out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                             capture_output=True, text=True, timeout=20,
-                             creationflags=subprocess.CREATE_NO_WINDOW).stdout  # type: ignore[attr-defined]
-    except (OSError, subprocess.SubprocessError):
-        return 0
-    killed = 0
-    for line in out.splitlines():
-        pid, _, cmd = line.partition("|")
-        if pid.strip().isdigit() and folder in cmd.lower():
-            subprocess.run(["taskkill", "/PID", pid.strip(), "/T", "/F"], capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)  # type: ignore[attr-defined]
-            killed += 1
-    return killed
-
-
-def storage_usable(storage: Path) -> bool:
-    """¿Se puede escribir en la carpeta y no está bloqueada por otro WebView2?"""
-    try:
-        storage.mkdir(parents=True, exist_ok=True)
-        probe = storage / f".probe-{os.getpid()}"
-        probe.write_bytes(b"ok")
-        probe.unlink()
-        lock = storage / "EBWebView" / "lockfile"
-        if lock.exists():
-            # Si otro proceso de WebView2 la tiene abierta, Windows no deja abrirla en escritura
-            with open(lock, "a+b"):
-                pass
-        return True
-    except OSError as exc:
-        log.warning("Carpeta de WebView2 no utilizable (%s): %s", storage, exc)
-        return False
-
-
-def prepare_storage(storage: Path) -> Path:
-    """Elige una carpeta de datos que WebView2 pueda usar sin conflictos."""
+    Una carpeta fija se puede quedar bloqueada (otro proceso, un cierre brusco) o con permisos de otra
+    sesión, y entonces WebView2 muestra «no puede leer ni escribir en el directorio de datos».
+    Con una carpeta única por ejecución eso no puede pasar; pywebview la borra al cerrar.
+    """
     import tempfile
-    temp_dir = Path(tempfile.gettempdir()) / f"IntunePackager-webview-{os.getpid()}"
-    if not acquire_single_instance():
-        log.info("Ya hay otra ventana abierta: se usa una carpeta temporal propia (%s)", temp_dir)
-        return temp_dir
-    if storage_usable(storage):
-        return storage
-    killed = kill_orphan_webviews(storage)
-    if killed:
-        log.info("Cerrados %d procesos de WebView2 huérfanos de una ejecución anterior", killed)
-        import time
-        time.sleep(1.5)
-        if storage_usable(storage):
-            return storage
-    log.warning("Se usa una carpeta temporal para WebView2: %s", temp_dir)
-    return temp_dir
+    import uuid
+    return Path(tempfile.gettempdir()) / f"{STORAGE_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
-def run_window(url: str, storage: Path) -> None:
-    """Muestra la ventana y bloquea hasta que el usuario la cierra."""
+def cleanup_stale_storage(max_age_hours: float = 12) -> int:
+    """Borra carpetas de WebView2 que dejaron ejecuciones cerradas a la fuerza (solo las nuestras)."""
+    import shutil
+    import tempfile
+    import time
+    removed = 0
+    root = Path(tempfile.gettempdir())
+    try:
+        candidates = [p for p in root.iterdir() if p.is_dir() and p.name.startswith(STORAGE_PREFIX)]
+    except OSError:
+        return 0
+    for p in candidates:
+        try:
+            if time.time() - p.stat().st_mtime > max_age_hours * 3600:
+                shutil.rmtree(p, ignore_errors=True)
+                removed += not p.exists()
+        except OSError:
+            continue
+    return removed
+
+
+def run_window(url: str, load_timeout: float = WINDOW_LOAD_TIMEOUT) -> bool:
+    """Muestra la ventana y bloquea hasta que se cierra.
+
+    Devuelve False si la interfaz no llegó a cargar (WebView2 roto o bloqueado): el llamador debe
+    abrir el navegador en su lugar.
+    """
+    import threading
+
     import webview
 
-    storage = prepare_storage(storage)
-    temporary = storage.name.startswith("IntunePackager-webview-")
+    from . import diagnostics
 
     webview.settings["ALLOW_DOWNLOADS"] = True          # por si algún enlace descarga directamente
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
@@ -192,20 +152,39 @@ def run_window(url: str, storage: Path) -> None:
         background_color="#0b0f1a",
     )
     api._bind(window)
-    window.events.loaded += lambda *a: log.info("Interfaz cargada en la ventana")
-    window.events.closed += lambda *a: log.info("Ventana cerrada por el usuario")
-    storage.mkdir(parents=True, exist_ok=True)
+    loaded = threading.Event()
+    gave_up = threading.Event()
+
+    def on_loaded(*_):
+        if not loaded.is_set():
+            diagnostics.phase("Interfaz cargada en la ventana")
+        loaded.set()
+
+    window.events.loaded += on_loaded
+    window.events.closed += lambda *a: log.info("Ventana cerrada")
+
+    def watchdog():
+        if loaded.wait(load_timeout):
+            return
+        log.error("La interfaz no cargó en %s s dentro de la ventana (¿WebView2 bloqueado o sin permisos?): "
+                  "se abre en el navegador", load_timeout)
+        gave_up.set()
+        try:
+            window.destroy()
+        except Exception:
+            log.exception("No se pudo cerrar la ventana")
+
+    threading.Thread(target=watchdog, name="window-watchdog", daemon=True).start()
+    storage = new_storage_dir()
     log.info("Abriendo ventana en %s (datos de WebView2: %s)", url, storage)
-    try:
-        webview.start(private_mode=False, storage_path=str(storage), localization={
-            "global.quitConfirmation": "¿Seguro que quieres salir?",
-            "global.ok": "Aceptar", "global.cancel": "Cancelar",
-            "global.saveFile": "Guardar archivo", "windows.fileFilter.allFiles": "Todos los archivos",
-        })
-    finally:
-        if temporary:
-            import shutil as _sh
-            _sh.rmtree(storage, ignore_errors=True)
+    diagnostics.phase("Abriendo la ventana")
+    # private_mode: pywebview borra la carpeta al cerrar y no persiste nada entre ejecuciones
+    webview.start(private_mode=True, storage_path=str(storage), localization={
+        "global.quitConfirmation": "¿Seguro que quieres salir?",
+        "global.ok": "Aceptar", "global.cancel": "Cancelar",
+        "global.saveFile": "Guardar archivo", "windows.fileFilter.allFiles": "Todos los archivos",
+    })
+    return not gave_up.is_set()
 
 
 def message_box(title: str, text: str, error: bool = False) -> None:

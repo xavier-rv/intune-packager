@@ -10,6 +10,7 @@ También funciona con `python run.py ...`. Registro de diagnóstico en
 import argparse
 import logging
 import os
+import shutil
 import socket
 import sys
 import threading
@@ -18,6 +19,9 @@ import traceback
 import webbrowser
 from pathlib import Path
 
+from app import diagnostics
+
+STARTUP = diagnostics.mark_start()      # tiempos previos a que arrancara Python (extracción del .exe)
 FROZEN = getattr(sys, "frozen", False)
 APP_HOME = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "IntunePackager"
 
@@ -88,9 +92,12 @@ def main() -> None:
     args = ap.parse_args()
 
     setup_logging()
-    log.info("Intune Packager %s (frozen=%s, python=%s)", "1.2.1", FROZEN, sys.version.split()[0])
+    log.info("Intune Packager %s (frozen=%s, python=%s)", "1.3.0", FROZEN, sys.version.split()[0])
+    log.info("[tiempo] Python arrancó %.1f s después de lanzar el programa %s", diagnostics.since_start(), STARTUP)
+    diagnostics.log_environment()
     port = free_port(args.host, args.port or (8765 if args.browser or args.server else 0))
     server, thread = start_server(args.host, port)
+    diagnostics.phase("Servidor interno listo")
     url = f"http://{args.host}:{port}/"
 
     from app import desktop
@@ -103,10 +110,14 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
     elif not args.browser and desktop.webview_available():
+        desktop.cleanup_stale_storage()
+        shutil.rmtree(APP_HOME / "webview", ignore_errors=True)   # carpeta fija de versiones anteriores
+        shown = False
         try:
-            desktop.run_window(url, APP_HOME / "webview")
+            shown = desktop.run_window(url)
         except Exception:
             log.exception("No se pudo abrir la ventana; se usa el navegador")
+        if not shown:
             browser_fallback(url, desktop)
     else:
         browser_fallback(url, desktop)
@@ -122,7 +133,8 @@ def browser_fallback(url: str, desktop) -> None:
         desktop.message_box(
             "Intune Packager",
             "Intune Packager se ha abierto en el navegador:\n\n" + url +
-            "\n\n(No se encontró Microsoft Edge WebView2 para mostrarlo en ventana propia.)\n\n"
+            "\n\n(No se pudo mostrar en ventana propia: WebView2 no está disponible o no se pudo iniciar. "
+            f"El motivo está en {LOG_FILE})\n\n"
             "Pulsa Aceptar para cerrar la aplicación.")
     else:
         print(f"Intune Packager abierto en {url}  (Ctrl+C para salir)", flush=True)

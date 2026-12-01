@@ -26,13 +26,18 @@ jobs:
           RUN_WINDOWS_E2E: "1"
         run: python -m pytest -v tests/test_windows_e2e.py -s
 
-      - name: Compilar .exe
-        run: pyinstaller packaging/IntunePackager.spec --noconfirm --clean
+      - name: Compilar versión en carpeta (arranque rápido)
+        env:
+          ONEDIR: "1"
+        run: pyinstaller packaging/IntunePackager.spec --noconfirm --clean --distpath dist-dir --workpath build-dir
 
-      - name: Prueba de humo del .exe
+      - name: Compilar versión de un solo .exe
+        run: pyinstaller packaging/IntunePackager.spec --noconfirm --clean --distpath dist-one --workpath build-one
+
+      - name: Prueba de humo del servidor (carpeta)
         shell: pwsh
         run: |
-          $p = Start-Process dist\IntunePackager.exe -ArgumentList '--server','--port','8799' -PassThru
+          $p = Start-Process dist-dir\IntunePackager\IntunePackager.exe -ArgumentList '--server','--port','8799' -PassThru
           try {
             $ok = $false
             for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
@@ -46,90 +51,86 @@ jobs:
             "Análisis OK: $($res.analysis.product_name) -> $($res.summary.verdict)"
           } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
-      - name: Prueba de humo del modo ventana
+      - name: Medir el arranque (carpeta frente a un solo .exe) y comprobar la ventana
         shell: pwsh
         run: |
           $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
-          Remove-Item $log -ErrorAction SilentlyContinue
-          $p = Start-Process dist\IntunePackager.exe -PassThru
-          try {
-            Start-Sleep 20
-            if (Test-Path $log) { Get-Content $log }
-            if ($p.HasExited) { throw "El .exe se cerró solo (código $($p.ExitCode))" }
-            $text = Get-Content $log -Raw
-            if ($text -notmatch 'Servidor interno en') { throw 'El servidor interno no arrancó' }
-            if ($text -notmatch 'Abriendo ventana') { throw 'No se intentó abrir la ventana' }
-            if ($text -notmatch 'Interfaz cargada en la ventana') { throw 'La ventana no llegó a cargar la interfaz' }
-            if ($text -match 'Error fatal|No se pudo abrir la ventana') { throw 'Error al abrir la ventana' }
-            'Modo ventana OK'
-          } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
+          function Measure-Start([string]$Exe, [string]$Label) {
+            Get-Process IntunePackager, msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 2
+            Remove-Item $log -ErrorAction SilentlyContinue
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process $Exe -PassThru
+            $loaded = $false
+            try {
+              while ($sw.Elapsed.TotalSeconds -lt 90 -and -not $loaded) {
+                Start-Sleep -Milliseconds 250
+                if (Test-Path $log) { $loaded = (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match 'Interfaz cargada en la ventana' }
+              }
+              $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+              "=== $Label : $secs s hasta que la interfaz cargó ==="
+              Get-Content $log
+              if (-not $loaded) { throw "$Label : la interfaz no cargó en 90 s" }
+              return $secs
+            } finally { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
+          }
+          $dir = Measure-Start 'dist-dir\IntunePackager\IntunePackager.exe' 'CARPETA'
+          $one = Measure-Start 'dist-one\IntunePackager.exe' 'UN SOLO EXE'
+          "RESUMEN  carpeta: $dir s   un solo exe: $one s"
+          Get-ChildItem dist-dir\IntunePackager -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "Carpeta: {0} ficheros, {1:N0} MB" -f $_.Count, ($_.Sum / 1MB) }
+          "Un solo exe: {0:N0} MB" -f ((Get-Item dist-one\IntunePackager.exe).Length / 1MB)
 
-      - name: Prueba de humo - reabrir tras un cierre brusco (procesos huérfanos bloqueando la carpeta)
-        shell: pwsh
-        run: |
-          $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
-          Get-Process IntunePackager, msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
-          Remove-Item $log -ErrorAction SilentlyContinue
-          $a = Start-Process dist\IntunePackager.exe -PassThru
-          Start-Sleep 20
-          # Cierre brusco SOLO de la app: sus procesos de WebView2 pueden quedar huérfanos
-          Get-Process IntunePackager -ErrorAction SilentlyContinue | Stop-Process -Force
-          Start-Sleep 2
-          $orphans = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
-          "Procesos WebView2 que quedaron tras el cierre brusco: $orphans"
-          $b = Start-Process dist\IntunePackager.exe -PassThru
-          try {
-            Start-Sleep 25
-            $text = Get-Content $log -Raw
-            $text
-            if ($b.HasExited) { throw 'El .exe se cerró al reabrirlo' }
-            $loaded = ([regex]::Matches($text, 'Interfaz cargada en la ventana')).Count
-            if ($loaded -lt 2) { throw 'La segunda apertura no cargó la ventana' }
-            'Reapertura tras cierre brusco: OK'
-          } finally { taskkill /PID $b.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
-
-      - name: Prueba de humo - carpeta de WebView2 bloqueada por otro programa
+      - name: Prueba de humo - carpeta FIJA de WebView2 bloqueada (el error que te salía) no debe afectar
         shell: pwsh
         run: |
           $base = Join-Path $env:LOCALAPPDATA 'IntunePackager'
           $log = Join-Path $base 'intune-packager.log'
           Get-Process IntunePackager, msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep 2
+          # Como en las versiones anteriores: carpeta fija bloqueada por otro proceso
           $lockDir = Join-Path $base 'webview\EBWebView'
           New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
           Remove-Item $log -ErrorAction SilentlyContinue
-          # Bloqueo exclusivo por un proceso ajeno (antivirus, copia de seguridad...)
           $fh = [IO.File]::Open((Join-Path $lockDir 'lockfile'), 'OpenOrCreate', 'ReadWrite', 'None')
-          $p = Start-Process dist\IntunePackager.exe -PassThru
+          $p = Start-Process dist-dir\IntunePackager\IntunePackager.exe -PassThru
           try {
-            Start-Sleep 25
+            Start-Sleep 20
             $text = Get-Content $log -Raw
             $text
             if ($p.HasExited) { throw 'El .exe se cerró' }
-            if ($text -notmatch 'Carpeta de WebView2 no utilizable') { throw 'No detectó la carpeta bloqueada' }
-            if ($text -notmatch 'Interfaz cargada en la ventana') { throw 'La ventana no cargó con la carpeta bloqueada' }
-            'Carpeta bloqueada: OK (usa carpeta temporal)'
+            if ($text -notmatch 'Interfaz cargada en la ventana') { throw 'La ventana no cargó con la carpeta fija bloqueada' }
+            if ($text -notmatch 'IntunePackager-wv-') { throw 'No usó una carpeta propia por ejecución' }
+            'Carpeta fija bloqueada: OK (ya no se usa)'
           } finally { $fh.Close(); taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }
 
-      - name: Prueba de humo - dos ventanas a la vez
+      - name: Prueba de humo - dos ventanas a la vez y reapertura tras cierre brusco
         shell: pwsh
         run: |
           $log = Join-Path $env:LOCALAPPDATA 'IntunePackager\intune-packager.log'
           Get-Process IntunePackager, msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep 2
           Remove-Item $log -ErrorAction SilentlyContinue
-          $a = Start-Process dist\IntunePackager.exe -PassThru
-          Start-Sleep 20
-          $b = Start-Process dist\IntunePackager.exe -PassThru
+          $exe = 'dist-dir\IntunePackager\IntunePackager.exe'
+          $a = Start-Process $exe -PassThru
+          Start-Sleep 10
+          $b = Start-Process $exe -PassThru
           try {
-            Start-Sleep 25
+            Start-Sleep 20
             $text = Get-Content $log -Raw
-            $text
             if ($a.HasExited -or $b.HasExited) { throw 'Alguna instancia se cerró' }
             $loaded = ([regex]::Matches($text, 'Interfaz cargada en la ventana')).Count
             if ($loaded -lt 2) { throw "Solo cargaron $loaded ventanas" }
-            if ($text -notmatch 'carpeta temporal propia') { throw 'La segunda instancia no usó su propia carpeta' }
             'Dos ventanas: OK'
+            # Cierre brusco de la primera (WebView2 puede quedar huérfano) y reapertura
+            Stop-Process -Id $a.Id -Force
+            Start-Sleep 2
+            $c = Start-Process $exe -PassThru
+            Start-Sleep 20
+            $text = Get-Content $log -Raw
+            if ($c.HasExited) { throw 'La reapertura se cerró' }
+            if (([regex]::Matches($text, 'Interfaz cargada en la ventana')).Count -lt 3) { throw 'La reapertura no cargó' }
+            'Reapertura tras cierre brusco: OK'
+            taskkill /PID $c.Id /T /F 2>&1 | Out-Null
           } finally {
             foreach ($x in $a, $b) { taskkill /PID $x.Id /T /F 2>&1 | Out-Null }
             $global:LASTEXITCODE = 0
@@ -138,10 +139,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: IntunePackager
-          path: dist/IntunePackager.exe
+          path: dist-dir/IntunePackager
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IntunePackager-un-solo-exe
+          path: dist-one/IntunePackager.exe
 
       - name: Publicar release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/IntunePackager.exe
+          files: dist-one/IntunePackager.exe
